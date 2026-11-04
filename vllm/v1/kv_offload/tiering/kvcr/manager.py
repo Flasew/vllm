@@ -23,7 +23,6 @@ from kvcr import (
 )
 from kvcr.config import (
     G3Options,
-    KeyAdapter,
     KVCRBackendConfigs,
     KVCRConfig,
     KVCRGuardConfig,
@@ -51,6 +50,7 @@ from kvcr.types import (
 )
 from typing_extensions import override
 
+from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -180,7 +180,9 @@ class _FrameworkPinAdapter:
     def _resolve_pin(
         self, parent: ParentManager, keys: Collection[BlockKey]
     ) -> tuple[str, dict[BlockKey, list[MemoryRef] | None]] | None:
-        offload_keys = tuple(OffloadKey(bytes(key)) for key in keys)
+        offload_keys = tuple(
+            self._tier._key_adapter.encode_to_framework(key) for key in keys
+        )
         request_id = f"kvcr-source:{self._next_request_id}"
         self._next_request_id += 1
         req_context = ReqContext(req_id=request_id)
@@ -210,7 +212,9 @@ class _FrameworkPinAdapter:
             )
             make_descriptor = self._tier._make_descriptor
             for key, chunk_id in zip(job_keys, job.chunk_ids.tolist()):
-                descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
+                descriptors[self._tier._key_adapter.decode_from_framework(key)] = [
+                    make_descriptor(chunk_id)
+                ]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
             return pin_handle, descriptors
@@ -244,10 +248,17 @@ class _FrameworkPinAdapter:
 
 
 class _VllmKeyAdapter:
-    """Convert between KVCR keys and vLLM key representations."""
+    """Translate keys; reverse lookup follows KVCR's tier-specific inventory."""
 
-    def encode_to_framework(self, key: BlockKey) -> object:
-        raise NotImplementedError("Not used")
+    def __init__(self) -> None:
+        # Unique hashes use an immutable (key, tier mask). Only collisions need
+        # a dictionary; progress rejects those without reading its mutable data.
+        self._router_keys: dict[
+            int | bytes, tuple[BlockKey, int] | dict[BlockKey, int]
+        ] = {}
+
+    def encode_to_framework(self, key: BlockKey) -> OffloadKey:
+        return OffloadKey(key)
 
     def decode_from_framework(self, framework_key: object) -> BlockKey:
         if not isinstance(framework_key, bytes):
@@ -259,7 +270,10 @@ class _VllmKeyAdapter:
         return maybe_convert_block_hash(block_hash)
 
     def decode_from_router(self, router_key: int | bytes) -> BlockKey:
-        raise NotImplementedError("Not used")
+        entry = self._router_keys[router_key]
+        if isinstance(entry, dict):
+            raise ValueError(f"ambiguous KVCR router hash: {router_key!r}")
+        return entry[0]
 
 
 # Job metadata, remaining blocks, aggregate success, and successful load keys.
@@ -344,7 +358,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             raise ValueError(
                 "KVCR local G2/G3 inventory requires self_describing_kv_events"
             )
-        self._key_adapter: KeyAdapter = _VllmKeyAdapter()
+        self._key_adapter = _VllmKeyAdapter()
+        if not envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES:
+            # KVCR hints carry uint64 hashes; byte projections never match them.
+            logger.warning(
+                "KVCR router hints require VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1; "
+                "kv.fetch hints will be rejected"
+            )
         advertise_host = control_advertise_host or socket.gethostname()
         dp_local_rank = offloading_spec.config.parallel.data_parallel_rank_local
         if dp_local_rank is None:
@@ -575,7 +595,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             success = success and all(entry.success for entry in entries.values())
             if successful_keys is not None and (remaining > 0 or not success):
                 successful_keys.update(
-                    OffloadKey(bytes(key))
+                    self._key_adapter.encode_to_framework(key)
                     for key, entry in entries.items()
                     if entry.success
                 )
@@ -693,13 +713,48 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def _record_inventory(self, event: InventoryEvent) -> None:
         if event.tier is CacheTier.LOCAL_G2:
             medium = Medium.CPU
+            tier = 1
         elif event.tier is CacheTier.G3:
             medium = Medium.STORAGE
+            tier = 2
         else:
             raise ValueError(f"unsupported KVCR inventory tier: {event.tier}")
+        router_keys = self._key_adapter._router_keys
+        for key in event.keys:
+            router_key = self._key_adapter.encode_to_router(key)
+            entry = router_keys.get(router_key)
+            if entry is None:
+                if not event.removed:
+                    router_keys[router_key] = (key, tier)
+            elif isinstance(entry, tuple):
+                previous, tiers = entry
+                if previous == key:
+                    remaining = tiers & ~tier if event.removed else tiers | tier
+                    if not remaining:
+                        del router_keys[router_key]
+                    elif remaining != tiers:
+                        router_keys[router_key] = (key, remaining)
+                elif not event.removed:
+                    router_keys[router_key] = {previous: tiers, key: tier}
+                    # Every block collides when a model has several KV cache
+                    # groups, so warn once and keep the per-hash detail at debug.
+                    logger.warning_once(
+                        "KVCR router hash collision: ambiguous hashes are "
+                        "rejected until inventory leaves one full key"
+                    )
+                    logger.debug("Ambiguous KVCR router hash: %r", router_key)
+            else:
+                tiers = entry.get(key, 0)
+                remaining = tiers & ~tier if event.removed else tiers | tier
+                if remaining:
+                    entry[key] = remaining
+                else:
+                    entry.pop(key, None)
+                if len(entry) == 1:
+                    router_keys[router_key] = next(iter(entry.items()))
         self._inventory_events.append(
             OffloadingEvent(
-                keys=[OffloadKey(bytes(key)) for key in event.keys],
+                keys=[self._key_adapter.encode_to_framework(key) for key in event.keys],
                 medium=medium,
                 removed=event.removed,
                 ownership="kvcr",

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import mmap
 from collections.abc import Collection, Iterable, Mapping
 from types import SimpleNamespace
@@ -385,7 +386,7 @@ def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure):
     _, blocks, request_id = kvcr.deliver_calls[0]
     assert request_id == "req"
     assert list(blocks) == [key]
-    (descriptor,) = blocks[key]
+    (descriptor,) = blocks[BlockKey(key)]
     assert descriptor == MemoryRef(end_point_name=kvcr.nixl_agent_name, element_index=2)
     assert type(descriptor.element_index) is int
     assert list(tier.get_finished_jobs()) == [JobResult(7, True)]
@@ -519,10 +520,12 @@ def test_kvcr_tier_serves_primary_pin_request(
 
     bindings = kvcr.constructor_bindings
     assert bindings is not None
+    assert bindings.request_pin is not None
     request = bindings.request_pin(keys)
 
     tier.serve_external_requests(Parent())
 
+    assert bindings.poll_pin_results is not None
     [(queued_request, result)] = bindings.poll_pin_results()
     assert queued_request == request
     assert lifecycle == ["new", "finished"]
@@ -544,6 +547,7 @@ def test_kvcr_tier_serves_primary_pin_request(
     def release_pin():
         nonlocal polls
         polls += 1
+        assert bindings.release_pin is not None
         bindings.release_pin(pin_handle)
         return []
 
@@ -633,14 +637,14 @@ def test_kvcr_tier_stores_and_emits_inventory(monkeypatch):
         ("", 2 * tier.block_size_bytes)
     ]
 
-    key = OffloadKey(b"k0")
+    key = make_offload_key(b"stored-hash", 0)
     tier.submit_store(_job(11, ReqContext(req_id="req"), key=key, chunk_id=2))
 
     _, blocks = kvcr.deposit_calls[0]
-    assert blocks[key] == [
+    assert blocks[BlockKey(key)] == [
         MemoryRef(end_point_name=kvcr.nixl_agent_name, element_index=2)
     ]
-    assert type(blocks[key][0].element_index) is int
+    assert type(blocks[BlockKey(key)][0].element_index) is int
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
 
     assert kvcr.inventory_sink is not None
@@ -656,6 +660,129 @@ def test_kvcr_tier_stores_and_emits_inventory(monkeypatch):
         ([key], Medium.STORAGE, "kvcr", False),
     ]
     assert all(event.removal_expected for event in events)
+    tier.shutdown()
+
+
+@pytest.mark.parametrize("int_hashes", [False, True])
+@pytest.mark.parametrize("hash_bytes", [8, 16, 32])
+def test_key_adapter_preserves_framework_identity(monkeypatch, int_hashes, hash_bytes):
+    """Router projection must never replace the full hash and group identity."""
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", str(int(int_hashes)))
+    adapter = kvcr_manager._VllmKeyAdapter()
+    raw_hash = b"\x80" + b"\x00" * (hash_bytes - 2) + b"\x07"
+    key = make_offload_key(raw_hash, 42)
+    block_key = adapter.decode_from_framework(key)
+    assert block_key is key
+    assert adapter.encode_to_framework(block_key) is key
+    expected = (
+        int.from_bytes(raw_hash, "big") & ((1 << 64) - 1) if int_hashes else raw_hash
+    )
+    assert adapter.encode_to_router(block_key) == expected
+    with pytest.raises(KeyError):
+        adapter.decode_from_router(expected)
+    with pytest.raises(TypeError, match="bytes"):
+        adapter.decode_from_framework(7)
+
+
+@pytest.mark.parametrize("events_enabled", [False, True])
+@pytest.mark.parametrize("int_hashes", [False, True])
+def test_inventory_sink_controls_reverse_lookup(
+    monkeypatch, events_enabled, int_hashes, caplog
+):
+    """Enabled inventory events update reverse lookup before publication."""
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", str(int(int_hashes)))
+    kvcr = RecordingKVCR()
+    with caplog.at_level(logging.WARNING, logger=kvcr_manager.logger.name):
+        tier = _make_tier(
+            monkeypatch,
+            kvcr,
+            enable_kv_cache_events=events_enabled,
+            self_describing_kv_events=True,
+        )
+    # Byte hashes can never match KVCR's uint64 hint protocol.
+    warned = "require VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES" in caplog.text
+    assert warned is not int_hashes
+    key = BlockKey(make_offload_key(b"hash" * 8, 7))
+    assert kvcr.constructor_bindings is not None
+    adapter = kvcr.constructor_bindings.key_adapter
+    assert adapter is not None
+    router_key = adapter.encode_to_router(key)
+    sink = kvcr.inventory_sink
+    with pytest.raises(KeyError):
+        adapter.decode_from_router(router_key)
+    if not events_enabled:
+        assert sink is None
+        assert list(tier.take_events()) == []
+        tier.shutdown()
+        return
+    assert sink is not None
+    for cache_tier in (CacheTier.LOCAL_G2, CacheTier.LOCAL_G2, CacheTier.G3):
+        sink(InventoryEvent((key,), cache_tier, False))
+        assert adapter.decode_from_router(router_key) == key
+    for _ in range(2):
+        sink(InventoryEvent((key,), CacheTier.LOCAL_G2, True))
+        assert adapter.decode_from_router(router_key) == key
+    sink(InventoryEvent((key,), CacheTier.G3, True))
+    with pytest.raises(KeyError):
+        adapter.decode_from_router(router_key)
+    sink(InventoryEvent((key,), CacheTier.G3, True))
+    events = list(tier.take_events())
+    assert len(events) == 7
+    assert all(event.keys == [key] for event in events)
+    tier.shutdown()
+
+
+@pytest.mark.parametrize("int_hashes", [False, True])
+@pytest.mark.parametrize("remove_first", [False, True])
+def test_inventory_collisions_reject_lookup_until_unique(
+    monkeypatch, int_hashes, remove_first, caplog
+):
+    """Neither group collisions nor truncated hashes may choose a different key."""
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", str(int(int_hashes)))
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr, enable_kv_cache_events=True)
+    assert kvcr.constructor_bindings is not None
+    adapter = kvcr.constructor_bindings.key_adapter
+    assert adapter is not None
+    sink = kvcr.inventory_sink
+    assert sink is not None
+    raw_hash = (123).to_bytes(32, "big")
+    first = BlockKey(make_offload_key(raw_hash, 0))
+    second = BlockKey(make_offload_key(raw_hash, 1))
+    third_hash = ((1 << 200) | 123).to_bytes(32, "big") if int_hashes else raw_hash
+    third = BlockKey(make_offload_key(third_hash, 2))
+    unrelated = BlockKey(make_offload_key((456).to_bytes(32, "big"), 0))
+    router_key = adapter.encode_to_router(first)
+    for key in (first, second, third):
+        assert adapter.encode_to_router(key) == router_key
+    with caplog.at_level(logging.DEBUG, logger=kvcr_manager.logger.name):
+        sink(
+            InventoryEvent((first, second, third, unrelated), CacheTier.LOCAL_G2, False)
+        )
+    assert adapter.decode_from_router(adapter.encode_to_router(unrelated)) == unrelated
+    # The collision is logged per hash at debug level only; see warning_once.
+    assert caplog.text.count("Ambiguous KVCR router hash") == 1
+    sink(InventoryEvent((second,), CacheTier.G3, False))
+    with pytest.raises(ValueError, match="ambiguous"):
+        adapter.decode_from_router(router_key)
+    sink(InventoryEvent((third,), CacheTier.LOCAL_G2, True))
+    sink(InventoryEvent((second,), CacheTier.LOCAL_G2, True))
+    with pytest.raises(ValueError, match="ambiguous"):
+        adapter.decode_from_router(router_key)
+    removed, removed_tier, survivor, survivor_tier = (
+        (first, CacheTier.LOCAL_G2, second, CacheTier.G3)
+        if remove_first
+        else (second, CacheTier.G3, first, CacheTier.LOCAL_G2)
+    )
+    sink(InventoryEvent((removed,), removed_tier, True))
+    assert adapter.decode_from_router(router_key) == survivor
+    sink(InventoryEvent((removed, third), CacheTier.LOCAL_G2, True))
+    assert adapter.decode_from_router(router_key) == survivor
+    sink(InventoryEvent((survivor,), survivor_tier, True))
+    with pytest.raises(KeyError):
+        adapter.decode_from_router(router_key)
+    sink(InventoryEvent((third,), CacheTier.LOCAL_G2, False))
+    assert adapter.decode_from_router(router_key) == third
     tier.shutdown()
 
 
@@ -696,10 +823,10 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
 
     op_handle, _, _ = kvcr.deliver_calls[0]
     kvcr.completed.clear()
-    kvcr.complete(op_handle, {keys[0]: successes[0]})
+    kvcr.complete(op_handle, {BlockKey(keys[0]): successes[0]})
     assert list(tier.get_finished_jobs()) == []
 
-    kvcr.complete(op_handle, {keys[1]: successes[1]})
+    kvcr.complete(op_handle, {BlockKey(keys[1]): successes[1]})
     tier.drain_jobs()
 
     assert list(tier.get_finished_jobs()) == [expected]
