@@ -53,6 +53,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata imp
     RankQuorum,
     Response,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.worker import (
+    DirectIOActor,
+)
 
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("kvcr") is None, reason="KVCR is not installed"
@@ -84,6 +87,7 @@ def test_owner_matches_native_sharding(monkeypatch, width):
 
 
 def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher):
+    monkeypatch.delenv("DIRECT_REFRESH_ON_FINISH", raising=False)
     monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
     monkeypatch.setenv("DIRECT_INSTANCE_PORT", "17771")
     monkeypatch.setenv("DIRECT_PRIVATE_BASE", "27771")
@@ -103,6 +107,10 @@ def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher
     assert extra["control_ports"] == [17771]
     assert extra["guard_pool_bytes"] == budget
     assert extra["cpu_bytes_to_use"] == 0
+    assert not extra["direct_refresh_on_finish"]
+    monkeypatch.setenv("DIRECT_REFRESH_ON_FINISH", "1")
+    cfg = launcher.config_for("guard.sock", "digest", budget)
+    assert cfg["kv_connector_extra_config"]["direct_refresh_on_finish"]
     monkeypatch.setenv("DIRECT_INSTANCE_PORT", "27773")
     with pytest.raises(ValueError, match="overlapping"):
         launcher.endpoint()
@@ -327,6 +335,99 @@ def test_replaced_fetch_uses_last_valid_scope(hint):
         scope.observe(key, i * 64)
     scope.flush()
     assert [scope.allows(k) for k in KEYS] == [False, True, False, False]
+
+
+class _CompletedRequest(ReqContext):
+    # The last sampled token has no KV. One more block is in flight.
+    num_computed_tokens = 320
+    num_in_flight_tokens = 64
+    num_prompt_tokens = 128
+    num_tokens = 256
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_refresh_piggybacks_on_every_finish(monkeypatch, clients, hint, sharded):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    cfg = _config(single=not sharded, rank_local=sharded)
+    cfg.extra_config.update(direct_refresh_on_finish=True, metadata_max_pending=1)
+    manager = DirectGuardManager(cfg)
+    try:
+        ctx = _CompletedRequest(
+            "r", kv_hints=msgspec.convert(hint, type=KvHintsEnvelope)
+        )
+        # Simulate GPU-only reuse. No lookup, load, or store in Guard.
+        manager.on_new_request(ctx)
+        for i in reversed(range(len(KEYS))):
+            ctx.set_offload_key_position(KEYS[i], (i + 1) * 64)
+        manager.on_request_finished(ctx)
+        ctx._offload_key_positions.clear()
+        # A full mailbox after the hint must preserve the refresh batch
+        # and retire each generation once, including owners with no keys.
+        manager.on_schedule_end(None)
+        for client in clients:
+            client.request.assert_called_once()
+            client.drain.side_effect = [[Response(0)], []]
+        manager.on_schedule_end(None)
+        for rank, client in enumerate(clients):
+            first, finish = client.request.call_args_list
+            assert first.args[0] == "hint"
+            expected = [
+                k
+                for k in KEYS[:3]
+                if sharded or placement.owner(k, len(clients)) == rank
+            ]
+            assert finish.args[:2] == ("finish", first.args[1])
+            assert list(finish.args[2]) == expected
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    "case", ["default", "failed", "unknown", "oversize", "inflight"]
+)
+def test_refresh_ignores_uncommitted_keys(case):
+    cfg = _config()
+    if case != "default":
+        cfg.extra_config["direct_refresh_on_finish"] = True
+    if case == "oversize":
+        cfg.extra_config["metadata_max_keys_per_request"] = 1
+    client = Mock()
+    client.drain.return_value = []
+    manager = DirectGuardManager(cfg, client=client)
+    try:
+        ctx = ReqContext("r") if case == "unknown" else _CompletedRequest("r")
+        if case == "inflight":
+            ctx.num_prompt_tokens = ctx.num_tokens = 320
+            ctx.num_in_flight_tokens = 256
+        manager.on_new_request(ctx)
+        ctx.set_offload_key_position(KEYS[1], 128)
+        ctx.set_offload_key_position(KEYS[0], 64)
+        if case == "failed":
+            manager.mark_load_failure(ctx.req_id)
+        manager.on_request_finished(ctx)
+        manager.on_schedule_end(None)
+        expected = KEYS[:1] if case == "inflight" else ()
+        assert client.request.call_args_list == [
+            call("finish", "r", expected),
+            call("poll"),
+        ]
+    finally:
+        manager.shutdown()
+
+
+def test_finish_retires_hint_even_when_refresh_fails():
+    actor = Mock()
+    finish = metadata.Request(0, "finish", "empty")
+    DirectIOActor._dispatch(actor, finish, Response(0))
+    actor.client.align_sequence.side_effect = RuntimeError("unavailable")
+    finish = metadata.Request(1, "finish", "busy", list(KEYS))
+    with pytest.raises(RuntimeError, match="unavailable"):
+        DirectIOActor._dispatch(actor, finish, Response(1))
+    assert actor.mock_calls == [
+        call._finish_request("empty"),
+        call.client.align_sequence(list(KEYS), use_current_time=True),
+        call._finish_request("busy"),
+    ]
 
 
 def test_replica_quorum_and_withdrawal(clients):

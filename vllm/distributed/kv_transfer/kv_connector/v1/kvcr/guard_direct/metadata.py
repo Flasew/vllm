@@ -176,7 +176,9 @@ class RankQuorum:
                 client.request("hint", request_id, hint=part)
                 for client, part in zip(self.clients, hints, strict=True)
             ]
-        elif self.single and kind in ("query", "touch"):
+        elif self.single and (
+            kind in ("query", "touch") or (kind == "finish" and keys)
+        ):
             # Keep each IPC channel in sequence so the post-store poll remains
             # a barrier even for a rank with no keys in this batch.
             parts = [[] for _ in self.clients]
@@ -192,7 +194,8 @@ class RankQuorum:
                     order.append(rank)
             ids = [
                 client.request(kind, request_id, part)
-                if part
+                # Even an empty owner must retire the native request.
+                if part or kind == "finish"
                 else client.request("poll")
                 for client, part in zip(self.clients, parts, strict=True)
             ]

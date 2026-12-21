@@ -404,7 +404,12 @@ class DirectIOActor(threading.Thread):
         elif message.kind == "hint":
             self._submit_hint(message.hint, request)
         elif message.kind == "finish":
-            self._finish_request(request)
+            try:
+                if keys:
+                    # KVCR refreshes only still-resident, committed rows.
+                    self.client.align_sequence(keys, use_current_time=True)
+            finally:
+                self._finish_request(request)
         elif message.kind == "touch":
             self.client.align_sequence(keys, use_current_time=True)
         # Poll simply collects inventory and metrics in the same sequence.

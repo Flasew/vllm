@@ -129,6 +129,9 @@ class DirectGuardManager(OffloadingManager):
         self._clock = clock if clock is not None else monotonic
         self._max_requests = int(extra.get("metadata_max_requests", 4096))
         self._max_keys = int(extra.get("metadata_max_keys_per_request", 65536))
+        self._refresh_on_finish = extra.get("direct_refresh_on_finish", False)
+        if type(self._refresh_on_finish) is not bool:
+            raise ValueError("direct_refresh_on_finish must be a boolean")
         self._query_batch_keys = int(extra.get("metadata_query_batch_keys", 32768))
         if not 1 <= self._query_batch_keys <= 65536:
             raise ValueError("metadata_query_batch_keys must be in [1, 65536]")
@@ -149,7 +152,7 @@ class DirectGuardManager(OffloadingManager):
             int, tuple[str, _RequestState, tuple[bytes, ...], int, float]
         ] = {}
         self._controls: set[int] = set()
-        self._finishes: deque[tuple[str, dict | None]] = deque()
+        self._finishes: deque[tuple[str, dict | None, tuple[bytes, ...]]] = deque()
         self._poll_id: int | None = None
         self._epoch = 0
         self._events: list[OffloadingEvent] = []
@@ -622,6 +625,29 @@ class DirectGuardManager(OffloadingManager):
         state.known.update(new_keys)
         state.touched.update(dict.fromkeys(keys))
 
+    def _completed_prefix(self, req_context, state) -> tuple[bytes, ...]:
+        """Refresh GPU hits too, without retaining the completed request."""
+        if not self._refresh_on_finish or state is None or state.load_failed:
+            return ()
+        positions = req_context._offload_key_positions
+        if not positions or len(positions) > self._max_keys:
+            return ()
+        # vLLM freezes these counts at logical completion. Follow its tiered
+        # KVCR boundary, excluding in-flight work and the last sampled token.
+        counts = (
+            req_context.num_computed_tokens,
+            req_context.num_in_flight_tokens,
+            req_context.num_prompt_tokens,
+            req_context.num_tokens,
+        )
+        if any(type(n) is not int or n < 0 for n in counts):
+            return ()
+        computed, in_flight, prompt, total = counts
+        limit = min(computed - in_flight, max(prompt, total - 1))
+        keys = [key for key, end in positions.items() if 0 < end <= limit]
+        keys.sort(key=positions.__getitem__)
+        return tuple(keys)
+
     def on_request_finished(self, req_context):
         # Native job/hint ownership persists in the worker until its jobs drain.
         if len(self._finishes) >= self._max_requests:
@@ -631,7 +657,8 @@ class DirectGuardManager(OffloadingManager):
         # schedule boundary. Its independent actions still need delivery.
         pending = state.hint if state is not None and state.hint_pending else None
         native_id = state.hint_id if state is not None else None
-        self._finishes.append((native_id or req_context.req_id, pending))
+        prefix = self._completed_prefix(req_context, state)
+        self._finishes.append((native_id or req_context.req_id, pending, prefix))
 
     def _accept_query(self, query, response):
         """Validate the full reply but only cache live, authorized observations."""
@@ -801,13 +828,14 @@ class DirectGuardManager(OffloadingManager):
         try:
             # Finish old generations before issuing metadata for a reused ID.
             while self._finishes:
-                request_id, pending = self._finishes[0]
+                request_id, pending, prefix = self._finishes[0]
                 if pending is not None:
                     self._controls.add(
                         self._client.request("hint", request_id, hint=pending)
                     )
-                    self._finishes[0] = (request_id, None)
-                self._controls.add(self._client.request("finish", request_id))
+                    self._finishes[0] = (request_id, None, prefix)
+                # Piggyback one ordered batch on the existing finish barrier.
+                self._controls.add(self._client.request("finish", request_id, prefix))
                 self._finishes.popleft()
             for request_id, state in self._requests.items():
                 self._submit_request(request_id, state)

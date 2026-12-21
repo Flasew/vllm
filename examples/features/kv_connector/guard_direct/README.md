@@ -77,6 +77,17 @@ cannot move between shards. Check each shard individually. A skewed
 hash distribution in replicated mode can fill one early. Changing TP requires a fresh
 service and empty pools.
 
+### Host cache recency
+
+GPU prefix hits can bypass Guard reads and writes. Under cache pressure,
+the host LRU can evict a prefix that is still hot on GPU. To refresh
+recency on completion, set `DIRECT_REFRESH_ON_FINISH=1` or set
+`direct_refresh_on_finish` to `true` in the connector extra configuration.
+The default is off. Each worker receives its ordered subset of committed
+block keys in the existing finish message. KVCR updates recency for keys
+still present in the pool. Missing blocks stay absent. The update adds
+metadata and LRU work proportional to prefix length.
+
 ## Launch
 
 Use a trusted isolated development host with vLLM 0.35.0, NIXL 1.5.x,
