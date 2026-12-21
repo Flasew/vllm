@@ -203,7 +203,11 @@ class DirectIOActor(threading.Thread):
             from kvcr import InstanceEndpoint, ShardChannel
 
             instance = InstanceEndpoint(
-                host, ports[0], extra["direct_private_base"], self.layout.tp_size
+                host,
+                ports[0],
+                extra["direct_private_base"],
+                self.layout.tp_size,
+                rank_local=extra.get("direct_rank_local", False),
             )
             self.control = ShardChannel(instance, rank)
         else:
@@ -296,6 +300,7 @@ class DirectIOActor(threading.Thread):
             rank=rank,
             pid=os.getpid(),
             direct_mla_single=self.single,
+            direct_rank_local=self.config.extra_config.get("direct_rank_local", False),
             guard_pool_bytes=sum(
                 length for _, length, _ in core._local_dram._pools._regions.values()
             ),
@@ -306,6 +311,8 @@ class DirectIOActor(threading.Thread):
         paths = ["GPU->own Guard", "own Guard->GPU"]
         if self.single:
             paths.append(f"GPU->TP peers ({self.fanout_backend.upper()})")
+        elif ready["direct_rank_local"]:
+            paths.append("same-rank remote Guard->GPU")
         proof = dict(
             **ready,
             agent=self.agent,
@@ -710,11 +717,11 @@ class DirectGuardWorker(OffloadingWorker):
         if job_id in self._active or job_id in self._finished:
             raise ValueError("Duplicate direct GPU job ID")
         mapping = self.layout.map_indices(spec.keys, gpu_spec)
+        if kind == "load" and len(set(mapping.values())) != len(mapping):
+            raise ValueError("Duplicate GPU destination in Direct load")
         full_mapping = None
         if self.actor.single:
             if kind == "load":
-                if len(set(mapping.values())) != len(mapping):
-                    raise ValueError("Duplicate GPU destination in replicated MLA load")
                 full_mapping = mapping
             mapping = {
                 k: row

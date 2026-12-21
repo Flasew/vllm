@@ -139,8 +139,11 @@ class DirectGuardManager(OffloadingManager):
             client = RankQuorum(config, max_pending=max_pending)
         self._client = client
         self._requests: dict[str, _RequestState] = {}
+        self._rank_local = extra.get("direct_rank_local", False)
         self._shards = (
-            config.parallel.world_size if extra.get("direct_mla_single") else 1
+            config.parallel.world_size
+            if self._rank_local or extra.get("direct_mla_single")
+            else 1
         )
         self._queries: dict[
             int, tuple[str, _RequestState, tuple[bytes, ...], int, float]
@@ -280,10 +283,37 @@ class DirectGuardManager(OffloadingManager):
     def _remote_observation_deadline(
         self, state, proof, status, expires_at, current_keys, key
     ):
+        if not self._rank_local:
+            rank = owner(key, self._shards) if self._shards > 1 else 0
+            return self._rank_deadline(
+                state, proof, status, expires_at, current_keys, rank
+            )
+        # Sharded rows need every source lease, each with a distinct
+        # incarnation, generation and validity window. One miss suffices.
+        if proof is None:
+            return None
+        parts = proof.get("ranks")
+        if not isinstance(parts, list) or len(parts) != self._shards:
+            raise ValueError("Incomplete TP observation set")
+        deadline = expires_at
+        for rank, part in enumerate(parts):
+            if part is None and status == "MISS":
+                continue
+            until = self._rank_deadline(
+                state, part, status, expires_at, current_keys, rank
+            )
+            if until is None:
+                return None
+            deadline = min(deadline, until)
+        return deadline if deadline > self._clock() else None
+
+    def _rank_deadline(self, state, proof, status, expires_at, current_keys, rank):
         # Both clocks are the same target host's monotonic clock. Never use a
         # remote host timestamp or restart a lifetime when IPC replies drain.
         if proof is None:
             return None
+        if not isinstance(proof, dict):
+            raise ValueError("Invalid Guard observation")
         observed = proof.get("observed_at_monotonic")
         valid_until = proof.get("valid_until_monotonic")
         if (
@@ -325,7 +355,6 @@ class DirectGuardManager(OffloadingManager):
                 raise ValueError("confirmed observation source differs from hint")
         if state.remote_sources is None:
             state.remote_sources = {}
-        rank = owner(key, self._shards) if self._shards > 1 else 0
         previous, last_time = state.remote_sources.get(rank, (None, -1.0))
         if previous is not None and identity != previous:
             if observed <= last_time or (
@@ -333,12 +362,12 @@ class DirectGuardManager(OffloadingManager):
             ):
                 return None  # Late observation cannot roll ownership backward.
 
-            # Only pay for a membership index on a peer change.
+            # A rank-local block depends on every rank. With a complete
+            # replica per owner, only that owner's keys are affected.
             keys = chain(tuple(state.misses), tuple(state.statuses), state.inflight)
-            affected = (
-                k for k in keys if self._shards == 1 or owner(k, self._shards) == rank
-            )
-            state.invalidate_remote(affected, set(current_keys))
+            if not self._rank_local and self._shards > 1:
+                keys = (k for k in keys if owner(k, self._shards) == rank)
+            state.invalidate_remote(keys, set(current_keys))
         state.remote_sources[rank] = (identity, max(last_time, observed))
         return deadline
 
@@ -722,7 +751,7 @@ class DirectGuardManager(OffloadingManager):
         native_id = state.hint_id or request_id
         if state.hint_scope is not None and not state.load_failed:
             hint, changed, rendered, attest = state.hint_scope.flush()
-            # A canonical MLA group already has all of its hashes.
+            # A canonical group already has all of its hashes.
             # Re-observing positions must not repeat MOVE/INVALIDATE.
             if rendered and hint != state.hint:
                 state.hint_pending = True

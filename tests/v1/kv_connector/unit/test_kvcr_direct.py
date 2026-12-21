@@ -8,9 +8,11 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, call
 
+import msgspec
 import pytest
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -18,6 +20,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
     CopyRun,
     GPULoadStoreSpec,
+    LookupResult,
+    ReqContext,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
@@ -41,6 +45,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.hint_scope i
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.layout import (
     PackedLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.manager import (
+    DirectGuardManager,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata import (
     RankQuorum,
@@ -101,6 +108,48 @@ def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher
         launcher.endpoint()
 
 
+@pytest.mark.parametrize(("width", "block"), [(1, 32), (3, 64), (4, 128), (8, 16)])
+def test_sharded_spec_and_launcher(monkeypatch, launcher, width, block):
+    monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
+    monkeypatch.setenv("DIRECT_TP_SIZE", str(width))
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "1")
+    monkeypatch.setenv("DIRECT_MLA_SINGLE", "0")
+    monkeypatch.setenv("DIRECT_BLOCK_TOKENS", str(block))
+    monkeypatch.setattr(spec, "INSTANCE_MODE", True)
+    config = _config(single=False, rank_local=True, block=block, width=width)
+    budget = launcher.pool_budget(smoke=True)
+    cfg = launcher.config_for("guard.sock", "digest", budget)
+    config.extra_config.update(cfg["kv_connector_extra_config"])
+    assert config.extra_config["direct_rank_local"]
+    assert not config.extra_config["direct_mla_single"]
+    assert config.extra_config["router_hint_block_size"] == block
+    assert not spec.KVCRDirectGuardSpec(config).replicated_layout
+    binding = launcher.endpoint()
+    local = launcher.storage_identity(budget, (), binding)
+    monkeypatch.setenv("DIRECT_BLOCK_TOKENS", str(block * 2))
+    assert launcher.storage_identity(budget, (), binding) != local
+    monkeypatch.setenv("DIRECT_MLA_SINGLE", "1")
+    with pytest.raises(ValueError, match="Choose one"):
+        launcher.endpoint()
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "0")
+    assert launcher.storage_identity(budget, (), binding) != local
+    config.extra_config["direct_mla_single"] = True
+    with pytest.raises(ValueError, match="Rank-local Guard"):
+        spec.KVCRDirectGuardSpec(config)
+
+
+def test_sharded_launch_requires_endpoint_and_block_size(monkeypatch, launcher):
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "1")
+    monkeypatch.delenv("DIRECT_INSTANCE_HOST", raising=False)
+    monkeypatch.delenv("DIRECT_MLA_SINGLE", raising=False)
+    with pytest.raises(ValueError, match="DIRECT_INSTANCE_HOST"):
+        launcher.endpoint()
+    monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
+    monkeypatch.delenv("DIRECT_BLOCK_TOKENS", raising=False)
+    with pytest.raises(ValueError, match="DIRECT_BLOCK_TOKENS"):
+        launcher.block_tokens()
+
+
 def test_guard_pool_allocation(launcher):
     from kvcr.service.server import _parse_pool_sizes_gb
 
@@ -118,28 +167,32 @@ def test_guard_pool_allocation(launcher):
             )
 
 
-def _config(*, single=True, sizes=(128,)):
+def _config(*, single=True, sizes=(128,), rank_local=False, block=64, width=4):
     return OffloadingConfig(
-        groups=(OffloadingGroupConfig(64, tuple(map(str, range(len(sizes)))), 0),),
+        groups=(OffloadingGroupConfig(block, tuple(map(str, range(len(sizes)))), 0),),
         worker_kv_bytes_per_block=sum(sizes),
         enable_kv_cache_events=False,
         extra_config={
             "direct_mla_single": single,
-            "router_hint_block_size": 64,
-            **({"direct_private_base": 5000} if single else {}),
+            "direct_rank_local": rank_local,
+            "router_hint_block_size": block,
+            **({"direct_private_base": 5000} if single or rank_local else {}),
         },
         engine_id="test",
-        model=OffloadingModelConfig("test", "fp8_ds_mla"),
-        cache=OffloadingCacheConfig(64, 1),
-        parallel=OffloadingParallelConfig(0, 4, 4, 4, 1, 1, 1, 0, 1, None, False),
+        model=OffloadingModelConfig("test", "fp8_ds_mla" if single else "float16"),
+        cache=OffloadingCacheConfig(block, 1),
+        parallel=OffloadingParallelConfig(
+            0, width, width, width, 1, 1, 1, 0, 1, None, False
+        ),
         replicated_layout=single,
     )
 
 
 @pytest.fixture
-def clients(monkeypatch):
+def clients(monkeypatch, request):
     # Only the IPC boundary is simulated. Use the real quorum and wire replies.
-    clients = [Mock(spec=metadata.MetadataClient) for _ in range(4)]
+    width = getattr(request, "param", 4)
+    clients = [Mock(spec=metadata.MetadataClient) for _ in range(width)]
     for client in clients:
         client.request.side_effect = iter(range(8))
         client.drain.return_value = []
@@ -329,3 +382,123 @@ def test_layout_rejects_wrong_address(monkeypatch):
     pointers.ptrs[-1] += 1
     with pytest.raises(ValueError, match="span different blocks"):
         layout.map_indices(keys, pointers)
+
+
+def _proof(rank, **extra):
+    proof = dict(
+        status="FETCHABLE",
+        source_endpoint="tcp://source:1",
+        source_incarnation=f"peer-{rank}",
+        source_progress_epoch=1,
+        request_generation=f"request-{rank}",
+        residency_generation=1,
+        observed_at_monotonic=1.0,
+        valid_until_monotonic=5.0,
+    )
+    return dict(proof, **extra)
+
+
+@pytest.mark.parametrize(
+    "clients,block", [(1, 32), (3, 64), (4, 128), (8, 16)], indirect=["clients"]
+)
+def test_sharded_load_requires_every_slice(clients, block, hint):
+    cfg = _config(single=False, rank_local=True, width=len(clients), block=block)
+    now = 2.0
+    manager = DirectGuardManager(cfg, clock=lambda: now)
+    ctx = ReqContext("r", kv_hints=msgspec.convert(hint, type=KvHintsEnvelope))
+    try:
+        manager.on_new_request(ctx)
+        first, second = keys = KEYS[:2]
+        for i, key in enumerate(keys, 1):
+            ctx.set_offload_key_position(key, i * block)
+            assert manager.lookup(key, ctx) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        for rank, client in enumerate(clients):
+            native = client.request.call_args_list[0].args[1]
+            assert client.request.call_args_list[:2] == [
+                call("hint", native, hint=hint),
+                call("query", native, keys),
+            ]
+            reply = Response(
+                id=1,
+                statuses=[["HIT", "LOCAL_G2"], ["FETCHABLE", "REMOTE_G2"]],
+                observations=[None, _proof(rank, valid_until_monotonic=5.0 - rank / 4)],
+            )
+            replies = [Response(id=0), reply, Response(id=2)]
+            client.drain.side_effect = [[], replies] if rank == 0 else [replies, []]
+        manager._drain()
+        assert manager.lookup(second, ctx) == LookupResult.RETRY
+        manager._drain()
+        assert manager.lookup(first, ctx) == LookupResult.HIT
+        assert manager.lookup(second, ctx) == LookupResult.HIT
+        spec = manager.prepare_load(keys, ctx)
+        assert spec.keys == keys and spec.local_only == (0,)
+        now = 5.0 - (len(clients) - 1) / 4
+        assert manager.lookup(second, ctx) == LookupResult.RETRY
+        with pytest.raises(ValueError, match="lacks confirmed"):
+            manager.prepare_load(keys, ctx)
+    finally:
+        manager.shutdown()
+
+
+def test_sharded_query_rejects_mixed_or_unproven_sources(clients, hint):
+    cfg = _config(single=False, rank_local=True)
+    with closing(RankQuorum(cfg, max_pending=8)) as q:
+        q.request("hint", "r", hint=hint)
+        q.request("query", "r", KEYS)
+        q.request("finish", "r")
+        remote = ["FETCHABLE", "REMOTE_G2"]
+        pending = ["FETCHING", "REMOTE_G2"]
+        miss = ["MISS", None]
+        local = ["HIT", "LOCAL_G2"]
+        for rank, client in enumerate(clients):
+            proof = _proof(rank)
+            reply = Response(
+                id=1, statuses=[remote] * len(KEYS), observations=[proof] * len(KEYS)
+            )
+            if rank == 2:
+                reply.statuses = [local, miss, pending, remote]
+                reply.observations = [None, _proof(rank, status="MISS"), proof, None]
+            client.drain.return_value = [Response(id=0), reply, Response(id=2)]
+        _, merged, _ = q.drain()
+        assert merged.statuses == [miss, miss, pending, pending]
+        negative = {"ranks": [None, None, _proof(2, status="MISS"), None]}
+        assert merged.observations == [None, negative, None, None]
+        # Finishing the request revokes authority for subsequent queries.
+        query = q.request("query", "r", KEYS[:1])
+        for client in clients:
+            client.drain.return_value = [Response(id=query, statuses=[remote])]
+        with pytest.raises(ValueError, match="status"):
+            q.drain()
+
+
+def test_sharded_source_restart_expires_all_remote_blocks(clients, hint):
+    cfg = _config(single=False, rank_local=True)
+    manager = DirectGuardManager(cfg, clock=lambda: 3.0)
+    ctx = ReqContext("r", kv_hints=msgspec.convert(hint, type=KvHintsEnvelope))
+    manager.on_new_request(ctx)
+    state = manager._requests["r"]
+
+    def validate(proofs):
+        return manager._remote_observation_deadline(
+            state, {"ranks": proofs}, "FETCHABLE", 6.0, KEYS[:1], KEYS[0]
+        )
+
+    try:
+        old = [_proof(i) for i in range(len(clients))]
+        with pytest.raises(ValueError, match="Incomplete"):
+            validate(old[:-1])
+        with pytest.raises(ValueError, match="source differs"):
+            validate([*old[:-1], _proof(3, source_endpoint="tcp://other:1")])
+        assert validate(old) == 5.0
+        state.statuses[KEYS[1]] = ("FETCHABLE", "REMOTE_G2")
+        state.statuses[KEYS[2]] = ("HIT", "LOCAL_G2")
+        state.inflight.add(KEYS[3])
+        new = _proof(3, source_incarnation="new", observed_at_monotonic=2.0)
+        assert validate([*old[:-1], new]) == 5.0
+        assert state.statuses == {KEYS[2]: ("HIT", "LOCAL_G2")}
+        assert set(state.queued) == {KEYS[1]}
+        assert state.deferred_requery == {KEYS[3]}
+        assert validate(old) is None
+    finally:
+        manager.shutdown()

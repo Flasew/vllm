@@ -21,6 +21,9 @@ REQUEST_BLOCKS = 1562
 
 
 def block_sizes():
+    if os.environ.get("DIRECT_RANK_LOCAL") == "1":
+        # One rank's packed payload. The smoke test has no model weights.
+        return [int(os.environ.get("DIRECT_PAGE_BYTES", "1822720"))]
     if os.environ.get("VLLM_KV_CACHE_LAYOUT") == "BLHNC":
         # GLM-5.3 with MTP, rounded up to a 656-byte FlashMLA stride.
         return [41984 * 79 + 8448 * 22 + 448]
@@ -50,7 +53,7 @@ def page_spans(src_rows, dst_rows, start, length):
         length -= n
 
 
-def exercise(rank, barrier, transfer, after_store=None):
+def exercise(rank, barrier, transfer, after_store=None, peer=None):
     import torch
 
     tp = launched_size()
@@ -90,8 +93,10 @@ def exercise(rank, barrier, transfer, after_store=None):
     sizes = block_sizes()
     instance = "direct_private_base" in cfg.kv_connector_extra_config
     single = cfg.kv_connector_extra_config.get("direct_mla_single", False)
+    sharded = cfg.kv_connector_extra_config.get("direct_rank_local", False)
+    tokens = cfg.kv_connector_extra_config["router_hint_block_size"]
     if (
-        not single
+        sharded == single
         or cfg.kv_connector_extra_config.get("direct_one_guard")
         or len(cfg.kv_connector_extra_config["control_ports"])
         != (1 if instance else tp)
@@ -108,15 +113,17 @@ def exercise(rank, barrier, transfer, after_store=None):
             raise ValueError("Use 512 to 8986 blocks in the 32 GiB sharded pool")
     src_rows, dst_rows = page_maps(count, rank, tp)
     config = OffloadingConfig(
-        groups=(OffloadingGroupConfig(64, tuple(map(str, range(len(sizes)))), 0),),
+        groups=(OffloadingGroupConfig(tokens, tuple(map(str, range(len(sizes)))), 0),),
         worker_kv_bytes_per_block=sum(sizes),
         enable_kv_cache_events=False,
         extra_config=cfg.kv_connector_extra_config,
-        engine_id="glm-direct-smoke",
-        model=OffloadingModelConfig("glm-smoke", "fp8_ds_mla", 4096),
-        cache=OffloadingCacheConfig(64, 1),
+        engine_id="direct-smoke",
+        model=OffloadingModelConfig(
+            "smoke", "nvfp4" if sharded else "fp8_ds_mla", 4096
+        ),
+        cache=OffloadingCacheConfig(tokens, 1),
         parallel=OffloadingParallelConfig(rank, tp, tp, tp, 1, 1, 1, 0, 1, None, False),
-        replicated_layout=True,
+        replicated_layout=single,
         canonical_layout=False,
     )
     spec = OffloadingSpecFactory.create_spec(config)
@@ -127,7 +134,8 @@ def exercise(rank, barrier, transfer, after_store=None):
         torch.zeros([max(16, 2 * count + 1), n], dtype=torch.int8, device=device)
         for n in sizes
     ]
-    torch.manual_seed(64000)
+    # Detect cross-rank swaps even when every rank has the same logical keys.
+    torch.manual_seed(64000 + (rank if sharded else 0))
     for layer in layers:
         for row in src_rows:
             layer[row].random_(-128, 128)
@@ -141,7 +149,7 @@ def exercise(rank, barrier, transfer, after_store=None):
         if not bench:
             # Exercise every ordered reader/owner pair in the small test.
             if instance:
-                digest = digest[:-8] + (i % tp).to_bytes(8, "big")
+                digest = digest[:-8] + i.to_bytes(8, "big")
             else:
                 digest = bytes([i % tp]) + digest[1:]
         return make_offload_key(digest, 0)
@@ -149,6 +157,8 @@ def exercise(rank, barrier, transfer, after_store=None):
     keys = tuple(test_key(i) for i in range(count))
 
     def local_count(subset):
+        if sharded:
+            return len(subset)
         return sum(owner(k, tp) == rank for k in subset)
 
     stored = local_count(keys)
@@ -189,7 +199,68 @@ def exercise(rank, barrier, transfer, after_store=None):
                 raise TimeoutError("Scheduler still awaiting metadata")
             time.sleep(0.001)
 
+    def peer_fetch(endpoint, pipes):
+        from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+        from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
+            worker as direct_worker,
+        )
+
+        for job_id, action in enumerate(("kv.fetch", "kv.evict_on_fetch"), 1):
+            if manager:
+                payload = dict(
+                    source_control_endpoint=endpoint,
+                    block_hashes=[direct_worker.Keys.encode_to_router(k) for k in keys],
+                )
+                hint = KvHintsEnvelope(
+                    "0.1", action, [KvHintAction("load", action, "1.0", payload)]
+                )
+                ctx = ReqContext(action, kv_hints=hint)
+                for i, key in enumerate(keys, 1):
+                    ctx.set_offload_key_position(key, tokens * i)
+                manager.on_new_request(ctx)
+                deadline = time.monotonic() + 30
+                while True:
+                    states = [manager.lookup(key, ctx) for key in keys]
+                    if all(s == LookupResult.HIT for s in states):
+                        break
+                    if LookupResult.MISS in states or time.monotonic() > deadline:
+                        raise RuntimeError(f"Remote readiness failed: {states}")
+                    manager.on_schedule_end(ScheduleEndContext([], []))
+                    time.sleep(0.001)
+                if any(
+                    manager.get_load_source(k, ctx) != CacheHitSource.P2P for k in keys
+                ):
+                    raise RuntimeError("Expected remote KV for every block")
+                load = manager.prepare_load(keys, ctx)
+                for pipe in pipes:
+                    pipe.send(load)
+            else:
+                load = pipes.recv()
+            layers[0][count + 1 :].zero_()
+            torch.cuda.synchronize()
+            barrier.wait()
+            if not worker.submit_load(job_id, load, ptrs(dst_rows)):
+                raise RuntimeError("Remote load refused")
+            expect_success(job_id, stored)
+            if not matches(layers[0], 0, count):
+                raise RuntimeError(f"{action} returned wrong bytes for rank {rank}")
+            print(
+                "DIRECT_REMOTE_VERIFIED", action, rank, stored * sum(sizes), flush=True
+            )
+            barrier.wait()
+            if manager:
+                manager.complete_load(keys, ctx)
+                manager.on_request_finished(ctx)
+                drain_scheduler()
+            # All metadata channels must stay open through the finish replies.
+            barrier.wait()
+
     try:
+        if peer and peer[0]:
+            peer_fetch(*peer)
+            return
         put, get = ReqContext("store"), ReqContext("reload")
         store = DirectSpec(keys, put.req_id)
         if manager:
@@ -238,13 +309,33 @@ def exercise(rank, barrier, transfer, after_store=None):
                         f"No TP quorum: {states}, inventory={manager._local_ready}"
                     )
                 time.sleep(0.001)
-            load = manager.prepare_load(keys, get)
+            if not peer:
+                load = manager.prepare_load(keys, get)
             print(
                 "DIRECT_QUORUM",
                 len(load.keys),
                 "confirmed owners",
                 flush=True,
             )
+        if peer:
+            if manager:
+                manager.on_request_finished(get)
+                drain_scheduler()
+                print("DIRECT_SOURCE_READY", flush=True)
+                deadline = time.monotonic() + 240
+                # The inventory withdraws a key at the first eviction. Keep the
+                # source alive until the final shard has released its copy.
+                while (
+                    any(manager._client.owners.get(k) for k in keys)
+                    if sharded
+                    else bool(manager._local_ready.intersection(keys))
+                ):
+                    manager.on_schedule_end(ScheduleEndContext([], []))
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Waiting for target evict-on-fetch")
+                    time.sleep(0.01)
+            barrier.wait()
+            return
         if bench and os.getenv("DIRECT_BENCH_BURST") == str(BURST_REQUESTS):
             if count != BURST_REQUESTS * REQUEST_BLOCKS:
                 raise ValueError("Use 4 x 1562 distinct single-copy blocks")
@@ -354,8 +445,7 @@ def exercise(rank, barrier, transfer, after_store=None):
                 result = results[first + i]
                 if (
                     not result.success
-                    or result.transfer_size
-                    != sum(sizes) * int(rank == owner(keys[i], tp))
+                    or result.transfer_size != sum(sizes) * local_count((keys[i],))
                     or not torch.equal(layers[0][src_rows[i]], layers[0][slot])
                 ):
                     raise RuntimeError(f"Bad concurrent single-owner load {result}")
@@ -408,12 +498,25 @@ def sample(rank, kind, iteration, count, start_ns):
 def main(*, after_store=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kv-transfer-config", type=json.loads, required=True)
-    cfg = parser.parse_args().kv_transfer_config
+    role = parser.add_mutually_exclusive_group()
+    role.add_argument("--smoke-source", action="store_true")
+    role.add_argument("--smoke-from")
+    args = parser.parse_args()
+    cfg = args.kv_transfer_config
     context = multiprocessing.get_context("spawn")
     tp = launched_size()
     barrier = context.Barrier(tp, timeout=300)
+    peers = [None] * tp
+    if args.smoke_from is not None:
+        if not args.smoke_from.startswith("tcp://"):
+            parser.error("Expected a source tcp://HOST:PORT")
+        channels = [context.Pipe(duplex=False) for _ in range(tp - 1)]
+        peers = [(args.smoke_from, [tx for _, tx in channels])]
+        peers.extend((args.smoke_from, rx) for rx, _ in channels)
+    elif args.smoke_source:
+        peers = [(None, None)] * tp
     workers = [
-        context.Process(target=exercise, args=(r, barrier, cfg, after_store))
+        context.Process(target=exercise, args=(r, barrier, cfg, after_store, peers[r]))
         for r in range(tp)
     ]
     for worker in workers:

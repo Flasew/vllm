@@ -21,7 +21,12 @@ def validate_hint_block_size(config, *, required=False):
     value = config.extra_config.get("router_hint_block_size")
     if value is None and not required:
         return None
-    if type(value) is not int or value != PACKED_BLOCK_TOKENS:
+    if type(value) is not int or value <= 0:
+        raise ValueError("router_hint_block_size must be a positive integer")
+    if (
+        not config.extra_config.get("direct_rank_local")
+        and value != PACKED_BLOCK_TOKENS
+    ):
         raise ValueError(
             f"direct hints require router_hint_block_size={PACKED_BLOCK_TOKENS}"
         )

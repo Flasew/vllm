@@ -62,7 +62,16 @@ class KVCRDirectGuardSpec(OffloadingSpec):
         single = extra.get("direct_mla_single", False)
         if type(single) is not bool:
             raise ValueError("direct_mla_single must be a boolean")
-        block_size = validate_hint_block_size(config, required=single)
+        rank_local = extra.get("direct_rank_local", False)
+        if type(rank_local) is not bool:
+            raise ValueError("direct_rank_local must be a boolean")
+        if rank_local and (single or "direct_private_base" not in extra):
+            raise ValueError("Rank-local Guard requires its own single endpoint")
+        block_size = validate_hint_block_size(config, required=single or rank_local)
+        if rank_local and (
+            config.replicated_layout or self.tokens_per_block != (block_size,)
+        ):
+            raise ValueError("Rank-local Guard requires one sharded KV group")
         # Leave spec.replicated_layout false. vLLM otherwise suppresses
         # submit_store on the other ranks, which also own rows in this layout.
         if single and (

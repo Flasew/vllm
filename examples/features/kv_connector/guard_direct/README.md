@@ -6,10 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 # Direct Guard for vLLM
 
 One KVCR service exposes one control address. Each tensor-parallel worker
-leases a Guard shard and registers its local GPU pages with NIXL. The owner
-stores one copy of each replicated MLA block in host memory. On restore,
-the owner reads the block into its GPU and fans it out to the other ranks.
-There is no CPU primary.
+leases a Guard shard and registers its local GPU pages with NIXL. Choose
+one layout for every replica in a pool. There is no CPU primary.
 
 This branch extends vLLM **0.35.0** through the existing
 `OffloadingConnector` and `OffloadingSpec` extension points. The
@@ -45,15 +43,30 @@ Start with empty pools when migrating from the standalone example.
 
 ## Placement and constraints
 
+For **replicated MLA** set `DIRECT_MLA_SINGLE=1`. One rank stores each
+complete 64-token block. On restore it reads once and copies to the other GPUs.
 With `DIRECT_INSTANCE_HOST` set, the owner is the router's unsigned
 64-bit hash modulo TP, excluding the cache group suffix. The legacy per-rank mode uses the first hash byte modulo TP.
 All ranks join every exchange, even ranks with zero local hits.
 A missing owner fails the logical load.
 
-The adapter requires a single local TP group, DP, PP, PCP and DCP of 1,
-replicated packed MLA, 64-token blocks and one block per chunk. Its TP
-width comes from the launch configuration. Verify layout and NIC placement
-before using a new model or host.
+For **sharded KV** set `DIRECT_RANK_LOCAL=1`, `DIRECT_MLA_SINGLE=0`,
+`DIRECT_INSTANCE_HOST` and `DIRECT_BLOCK_TOKENS` equal to the cache block
+size (for example 128). Every rank stores its own bytes under the same
+vLLM OffloadKey. A request-scoped `kv.fetch` names one source endpoint.
+The connector queries all ranks. The service routes each request to the
+matching rank, which writes its slice directly to the corresponding GPU.
+Only a complete set of local hits or a complete set of confirmed remote
+hits from that source can supply a block. A partial result triggers a miss.
+Independent prefetch, move and invalidation hints reach all ranks. The
+caller supplies the hints. The connector does not choose a remote peer.
+
+Use one local TP group with DP, PP, PCP and DCP of 1, one full-attention KV
+group, one block per chunk, and the same model revision, TP width, rank
+ordering, page layout and dtypes on all peers. The protocol rejects different
+widths and ownership modes. Operators must ensure model and layout identity.
+Cross-TP conversion, hybrid groups and multi-host TP are unsupported.
+Verify layout and NIC placement before using a new model or host.
 
 Use `DIRECT_POOL_GIB` for the **total host KV budget** in whole GiB
 (1 through 640). Each Guard gets an equal share rounded down to the
@@ -61,7 +74,7 @@ host page size. For TP4 a 640 GiB total yields 160 GiB per rank. For
 TP8 it yields 80 GiB. Journals, mapping alignment, RAM used by vLLM,
 and other service overhead require additional host memory. Capacity
 cannot move between shards. Check each shard individually. A skewed
-hash distribution can fill one early. Changing TP requires a fresh
+hash distribution in replicated mode can fill one early. Changing TP requires a fresh
 service and empty pools.
 
 ## Launch
@@ -75,7 +88,7 @@ The example below assumes the measured GB200 mapping. Substitute the actual
 NIC and port for each local GPU. Duplicate entries intentionally share a
 NIC. The launcher never guesses the topology.
 
-From the KVCR tree run the model-free smoke test before full serving.
+From the vLLM tree run the model-free smoke test before full serving.
 
 ```bash
 export DIRECT_INSTANCE_HOST="${POD_IP:-127.0.0.1}"
@@ -100,11 +113,38 @@ port defaults to 17771. Reserve a non-overlapping loopback range of TP
 ports for each instance sharing a network namespace. The service
 reserves the whole range before accepting any public traffic.
 
+### Two-host sharded transfer check
+
+Use disposable hosts. On each host use the settings above with the host's
+own reachable `DIRECT_INSTANCE_HOST`, and switch to sharded mode as follows.
+The example uses 128 tokens and 1,822,720 test bytes per rank per block.
+
+```bash
+export DIRECT_RANK_LOCAL=1 DIRECT_MLA_SINGLE=0 DIRECT_BLOCK_TOKENS=128
+export DIRECT_PAGE_BYTES=1822720
+runner=examples/features/kv_connector/guard_direct/run.py
+python3 -B "$runner" --smoke
+```
+
+On the source run `python3 -B "$runner" --smoke-source`. After
+`DIRECT_SOURCE_READY`, run the following on the other host with
+`SOURCE_IP` set to the source address.
+
+```bash
+python3 -B "$runner" --smoke-from "tcp://${SOURCE_IP}:17771"
+```
+
+The target checks every byte on each GPU for both `kv.fetch` and
+`kv.evict_on_fetch`. The fixture generates different data and GPU page IDs
+per rank. The source waits for eviction. Require `DIRECT_SMOKE_PASS` on
+both hosts. For replicated KV use the original MLA settings with
+`DIRECT_RANK_LOCAL=0` and run the same two commands.
+
 ## GLM benchmark example
 
 To launch a separate local benchmark server using a trusted
 [GLM-5.3-NVFP4 snapshot](https://huggingface.co/RadixArk/GLM-5.3-NVFP4/tree/6e389189d564d9d3e4ea7fa284fe91f136d8ae2a),
-retain the rank map and set the aggregate host budget.
+retain the rank map, unset `DIRECT_RANK_LOCAL` and set the aggregate host budget.
 
 ```bash
 export DIRECT_POOL_GIB=640
@@ -128,7 +168,7 @@ all owners. Never use a rank's private port.
 | Action | Send to | Effect |
 | --- | --- | --- |
 | `kv.fetch` | Destination request | Read confirmed blocks on demand and retain the source. |
-| `kv.evict_on_fetch` | Destination request | Remove eligible source blocks after successful whole-block transfer. Local hits leave the source untouched. |
+| `kv.evict_on_fetch` | Destination request | Each owner removes its source copy after its transfer succeeds. Local hits leave the source untouched. |
 | `kv.prefetch` | Source | Stage blocks at the destination independently of a request. |
 | `kv.move` | Source | Stage at the destination and retire eligible source copies after success. |
 | `kv.no_retain` | Instance that should change its admission policy | Set or clear persistent advice for subsequent optional deposits. |
@@ -178,9 +218,11 @@ The Direct manager sends the envelope before the first lookup, even if
 the request finishes before a scheduling step. Independent actions in
 the envelope run only on the owners of their keys. A request can name one
 remote source. The last valid fetch from that source replaces its hash
-list. Every remote hit requires a live source observation for the owning
-shard. If the probe queue is full the affected lookup batch misses.
-Delivery transfers into the owner's GPU, followed by local NIXL fanout.
+list. Every remote hit requires a live source observation for every
+required shard. If the probe queue is full the affected lookup batch misses.
+Only replicated MLA uses GPU fanout. In rank-local mode each transfer
+terminates at its own GPU. Evictions and moves are per shard. A failed
+transfer may leave partial residency, which cannot satisfy a full hit.
 Failed loads enter vLLM's recompute path. A remote hit never establishes a
 local Guard residency. The legacy per-rank port layout remains local-only
 for request hints.

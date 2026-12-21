@@ -107,7 +107,27 @@ def pool_budget(*, smoke=False, bench=False):
     return (gib * GIB // tp_size() // mmap.PAGESIZE) * mmap.PAGESIZE
 
 
+def rank_local():
+    sharded = enabled("DIRECT_RANK_LOCAL", "0")
+    if sharded:
+        if enabled("DIRECT_MLA_SINGLE", "0"):
+            raise ValueError("Choose one of DIRECT_RANK_LOCAL and DIRECT_MLA_SINGLE")
+        if "DIRECT_INSTANCE_HOST" not in os.environ:
+            raise ValueError("DIRECT_RANK_LOCAL requires DIRECT_INSTANCE_HOST")
+    return sharded
+
+
+def block_tokens():
+    if not rank_local():
+        return PACKED_BLOCK_TOKENS
+    value = os.environ.get("DIRECT_BLOCK_TOKENS", "")
+    if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+        raise ValueError("Set DIRECT_BLOCK_TOKENS to the sharded cache block size")
+    return int(value)
+
+
 def endpoint():
+    sharded = rank_local()
     if "DIRECT_INSTANCE_HOST" not in os.environ:
         if "DIRECT_INSTANCE_PORT" in os.environ or "DIRECT_PRIVATE_BASE" in os.environ:
             raise ValueError("Set DIRECT_INSTANCE_HOST to use one control endpoint")
@@ -121,9 +141,12 @@ def endpoint():
         int(os.environ.get("DIRECT_INSTANCE_PORT", "17771")),
         int(os.environ.get("DIRECT_PRIVATE_BASE", "27771")),
         tp_size(),
+        rank_local=sharded,
     )
-    if not enabled("DIRECT_MLA_SINGLE", "0"):
-        raise ValueError("Single endpoint requires DIRECT_MLA_SINGLE=1")
+    if not sharded and not enabled("DIRECT_MLA_SINGLE", "0"):
+        raise ValueError(
+            "Single endpoint requires DIRECT_MLA_SINGLE or DIRECT_RANK_LOCAL"
+        )
     return binding.host, binding.port, binding.private_base
 
 
@@ -149,7 +172,7 @@ def config_for(sock, digest, budget):
             "spec_module_path": f"{placement.__package__}.spec",
             "cpu_bytes_to_use": 0,
             "guard_pool_bytes": budget,
-            "router_hint_block_size": PACKED_BLOCK_TOKENS,
+            "router_hint_block_size": block_tokens(),
             "opportunistic_query": False,
             "guard_socket_path": str(sock),
             "compatibility_digest": digest,
@@ -157,6 +180,7 @@ def config_for(sock, digest, budget):
             "metadata_inventory_gate": True,
             "direct_persistent": "DIRECT_GUARD_DIR" in os.environ,
             "direct_mla_single": enabled("DIRECT_MLA_SINGLE", "0"),
+            "direct_rank_local": rank_local(),
             "direct_skip_ready": enabled("DIRECT_SKIP_READY"),
             "direct_rank_nics": enabled("DIRECT_RANK_NICS"),
             "metadata_max_keys_per_request": 524288,
@@ -235,6 +259,8 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
             "--private-base",
             str(base),
         ]
+        if rank_local():
+            command.append("--rank-local")
     numa = ["numactl", "--interleave=all"]
     if shutil.which(numa[0]) and subprocess.run([*numa, "true"]).returncode == 0:
         command = numa + command
@@ -265,6 +291,8 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
 
 
 def storage_identity(budget, devices, binding):
+    if rank_local():
+        return [tp_size(), budget, devices, "rank-local", block_tokens(), binding]
     storage = [tp_size(), budget, devices, "sharded-mla"]
     if binding:
         storage.extend(["router-uint64-mod-tp", binding])
@@ -367,7 +395,10 @@ def main():
     args = sys.argv[2:] if service else sys.argv[1:]
     external = "DIRECT_GUARD_DIR" in os.environ
     bench = args == ["--bench"]
-    smoke = bench or args == ["--smoke"]
+    peer_test = args == ["--smoke-source"] or (
+        len(args) == 2 and args[0] == "--smoke-from"
+    )
+    smoke = bench or peer_test or args == ["--smoke"]
     if (service and not external) or (smoke and external):
         raise ValueError(
             "DIRECT_GUARD_DIR is required for --guard-service "
@@ -375,28 +406,38 @@ def main():
         )
     if smoke:
         command = [sys.executable, str(HERE / "smoke.py")]
+        if peer_test:
+            if not endpoint():
+                raise ValueError("Peer smoke needs DIRECT_INSTANCE_HOST")
+            command.extend(args)
     elif len(args) > 1 and args[0] == "--":
         command = args[1:]
         if any(arg.split("=")[0] == "--kv-transfer-config" for arg in command):
             raise SystemExit("run.py provides --kv-transfer-config")
     else:
         raise SystemExit(
-            "usage: run.py --smoke | --bench | [--guard-service] -- python -m "
+            "usage: run.py --smoke | --smoke-source | --smoke-from tcp://HOST:PORT "
+            "| --bench | [--guard-service] -- python -m "
             "vllm.entrypoints.openai.api_server --model ..."
         )
     tp = tp_size(command)
     devices = rank_devices(tp)
     os.environ["DIRECT_TP_SIZE"] = str(tp)
     binding = endpoint()
-    if not enabled("DIRECT_MLA_SINGLE") or not enabled("DIRECT_RANK_NICS"):
-        raise ValueError(
-            "Sharded launch requires single-copy MLA and per-rank NIC mapping"
-        )
-    if os.environ.get("DIRECT_MLA_FANOUT", "nixl") != "nixl":
-        raise ValueError("Use DIRECT_MLA_FANOUT=nixl for this sharded deployment")
+    if not enabled("DIRECT_RANK_NICS"):
+        raise ValueError("Direct Guard requires per-rank NIC mapping")
     if os.environ.get("VLLM_KV_CACHE_LAYOUT") != "BLHNC":
-        raise ValueError("Set VLLM_KV_CACHE_LAYOUT=BLHNC for packed MLA")
-    os.environ.update(DIRECT_MLA_SINGLE="1", DIRECT_MLA_FANOUT="nixl")
+        raise ValueError("Set VLLM_KV_CACHE_LAYOUT=BLHNC for packed KV")
+    if rank_local():
+        block_tokens()
+        if enabled("DIRECT_MLA_PREFETCH", "0"):
+            raise ValueError("MLA prediction cannot be used with rank-local KV")
+    else:
+        if not enabled("DIRECT_MLA_SINGLE"):
+            raise ValueError("Choose single-copy MLA or rank-local KV")
+        if os.environ.get("DIRECT_MLA_FANOUT", "nixl") != "nixl":
+            raise ValueError("Use DIRECT_MLA_FANOUT=nixl for replicated KV")
+        os.environ.update(DIRECT_MLA_SINGLE="1", DIRECT_MLA_FANOUT="nixl")
     budget = pool_budget(smoke=smoke, bench=bench)
     from packaging.specifiers import SpecifierSet
 
