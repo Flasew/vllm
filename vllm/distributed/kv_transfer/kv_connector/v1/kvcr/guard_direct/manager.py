@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     StoreTrigger,
     TierFilter,
+    make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -137,6 +138,15 @@ class DirectGuardManager(OffloadingManager):
             raise ValueError("metadata_query_batch_keys must be in [1, 65536]")
         if min(self._max_requests, self._max_keys) <= 0:
             raise ValueError("metadata bounds must be positive")
+        self._arrival_min_blocks = extra.get("direct_refresh_on_arrival_min_blocks", 0)
+        if (
+            type(self._arrival_min_blocks) is not int
+            or not 0 <= self._arrival_min_blocks <= self._max_keys
+        ):
+            raise ValueError(
+                "direct_refresh_on_arrival_min_blocks must be a nonnegative "
+                "integer within the metadata key budget"
+            )
         if client is None:
             max_pending = int(extra.get("metadata_max_pending", 1024))
             client = RankQuorum(config, max_pending=max_pending)
@@ -511,7 +521,69 @@ class DirectGuardManager(OffloadingManager):
     def on_new_request(self, req_context):
         state = self._state(req_context)
         self._ensure_hint(state, req_context)
+        if self._arrival_min_blocks:
+            self._refresh_arrival(req_context, state)
         return RequestOffloadingContext()
+
+    def _refresh_arrival(self, req_context, state):
+        """Queue one LRU update for an unhinted prompt before it waits."""
+        # v0.35 installs this request under the manager lock before this hook.
+        # Do not synthesize positions or create state for untracked finishes.
+        scheduler = getattr(req_context, "_scheduler", None)
+        if (
+            scheduler is None
+            or not self._inventory_gate
+            or self._initial_inventory
+            or state.hint is not None
+            or not state.read_local
+            or state.load_failed
+            or state.known
+            or not scheduler._offloading_enabled
+            or not scheduler.access_mode.can_read
+        ):
+            return
+        status = scheduler._req_status.get(req_context.req_id)
+        if status is None or status.req_context is not req_context:
+            return
+        req, cfg = status.req, status.config
+        if (
+            status.finished_signaled
+            or status.load_failed
+            or req.is_finished()
+            or req.resumable
+            or req.skip_reading_external_kv
+            or len(cfg.kv_group_configs) != 1
+            or cfg.num_hash_lookahead_tokens
+        ):
+            return
+        group = cfg.kv_group_configs[0]
+        stride = group.hashes_per_chunk
+        if (
+            group.requires_cow_source
+            or group.sliding_window_size_in_chunks is not None
+            or group.tokens_per_chunk != group.tokens_per_block
+            or stride <= 0
+            or stride * cfg.tokens_per_hash != group.tokens_per_chunk
+        ):
+            return
+        limit = req.num_prompt_tokens
+        if status.max_load_tokens is not None:
+            limit = min(limit, status.max_load_tokens)
+        pages = min(limit // group.tokens_per_chunk, len(req.block_hashes) // stride)
+        if not self._arrival_min_blocks <= pages <= self._max_keys:
+            return
+
+        # Match RequestOffloadState.update_offload_keys without mutating it.
+        # Only the continuous prefix already published by the TP quorum
+        # qualifies. A touch never claims a read hit or reserves capacity.
+        prefix = []
+        for index in range(stride - 1, pages * stride, stride):
+            key = make_offload_key(req.block_hashes[index], group.group_idx)
+            if key not in self._local_ready:
+                break
+            prefix.append(key)
+        if len(prefix) >= self._arrival_min_blocks:
+            self.touch(prefix, req_context)
 
     def prepare_load(self, keys, req_context):
         state = self._state(req_context)

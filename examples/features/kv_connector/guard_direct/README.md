@@ -88,6 +88,18 @@ block keys in the existing finish message. KVCR updates recency for keys
 still present in the pool. Missing blocks stay absent. The update adds
 metadata and LRU work proportional to prefix length.
 
+To refresh long prefixes while requests wait for admission, set
+`DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS=512` or set
+`direct_refresh_on_arrival_min_blocks` to an integer in the connector extra
+configuration. Zero disables this option by default. With 128-token pages,
+512 blocks require at least 65,536 consecutive prompt tokens already in
+the local Guard inventory. This needs `metadata_inventory_gate=true` (set by
+the launcher), a single full-attention group and no hash lookahead. Only
+unhinted, non-resumable inputs eligible for local reads qualify. The scan
+stops at the first missing page. At the next scheduler flush the TP touch
+path updates recency for pages still present. It does not pin, fetch or
+authorize a hit. A request retired before the flush drops its pending touch.
+
 ## Launch
 
 Use a trusted isolated development host with vLLM 0.35.0, NIXL 1.5.x,

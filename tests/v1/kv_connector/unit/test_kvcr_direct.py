@@ -6,6 +6,7 @@
 import importlib.util
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import msgspec
@@ -22,6 +23,7 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
     ReqContext,
+    TierFilter,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
@@ -88,6 +90,7 @@ def test_owner_matches_native_sharding(monkeypatch, width):
 
 def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher):
     monkeypatch.delenv("DIRECT_REFRESH_ON_FINISH", raising=False)
+    monkeypatch.delenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", raising=False)
     monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
     monkeypatch.setenv("DIRECT_INSTANCE_PORT", "17771")
     monkeypatch.setenv("DIRECT_PRIVATE_BASE", "27771")
@@ -108,9 +111,14 @@ def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher
     assert extra["guard_pool_bytes"] == budget
     assert extra["cpu_bytes_to_use"] == 0
     assert not extra["direct_refresh_on_finish"]
+    assert extra["direct_refresh_on_arrival_min_blocks"] == 0
     monkeypatch.setenv("DIRECT_REFRESH_ON_FINISH", "1")
+    monkeypatch.setenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "512")
     cfg = launcher.config_for("guard.sock", "digest", budget)
     assert cfg["kv_connector_extra_config"]["direct_refresh_on_finish"]
+    assert (
+        cfg["kv_connector_extra_config"]["direct_refresh_on_arrival_min_blocks"] == 512
+    )
     monkeypatch.setenv("DIRECT_INSTANCE_PORT", "27773")
     with pytest.raises(ValueError, match="overlapping"):
         launcher.endpoint()
@@ -335,6 +343,166 @@ def test_replaced_fetch_uses_last_valid_scope(hint):
         scope.observe(key, i * 64)
     scope.flush()
     assert [scope.allows(k) for k in KEYS] == [False, True, False, False]
+
+
+class _ArrivalRequest(ReqContext):
+    def __init__(self):
+        super().__init__("r")
+        # Two hashes per packed page. The last page is incomplete.
+        req = SimpleNamespace(
+            num_prompt_tokens=255,
+            block_hashes=[h for key in KEYS for h in (b"unused", key[:-4])],
+            is_finished=lambda: False,
+            resumable=False,
+            skip_reading_external_kv=False,
+        )
+        group = SimpleNamespace(
+            group_idx=0,
+            tokens_per_block=64,
+            tokens_per_chunk=64,
+            hashes_per_chunk=2,
+            requires_cow_source=False,
+            sliding_window_size_in_chunks=None,
+        )
+        self.status = SimpleNamespace(
+            req=req,
+            req_context=self,
+            finished_signaled=False,
+            load_failed=False,
+            max_load_tokens=None,
+            config=SimpleNamespace(
+                kv_group_configs=(group,),
+                tokens_per_hash=32,
+                num_hash_lookahead_tokens=0,
+            ),
+        )
+        self._scheduler = SimpleNamespace(
+            _req_status={"r": self.status},
+            _offloading_enabled=True,
+            access_mode=SimpleNamespace(can_read=True),
+        )
+
+
+@pytest.mark.parametrize("clients", [2, 3, 8], indirect=True)
+@pytest.mark.parametrize("sharded", [True, False])
+def test_arrival_uses_only_contiguous_quorum(monkeypatch, clients, sharded):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    cfg = _config(single=not sharded, rank_local=sharded, width=len(clients))
+    cfg.extra_config.update(
+        metadata_inventory_gate=True, direct_refresh_on_arrival_min_blocks=2
+    )
+    manager = DirectGuardManager(cfg)
+    try:
+        manager.on_schedule_end(None)
+        for rank, client in enumerate(clients):
+            # A hole on just one rank breaks a sharded prefix for every rank.
+            keys = (
+                [k for k in KEYS if (k != KEYS[2] or rank != 0)]
+                if sharded
+                else [k for k in KEYS if placement.owner(k, len(clients)) == rank]
+            )
+            events = [dict(tier="LOCAL_G2", removed=False, keys=keys)] if keys else []
+            client.drain.return_value = [Response(0, events=events)]
+        manager._drain()
+        ctx = _ArrivalRequest()
+        manager.on_new_request(ctx)
+        prefix = KEYS[:2] if sharded else KEYS[:3]
+        state = manager._requests["r"]
+        assert tuple(state.touched) == prefix
+        assert (
+            not state.statuses and not state.queued and not ctx._offload_key_positions
+        )
+        for client in clients:
+            client.drain.return_value = []
+            client.request.reset_mock()
+        manager.on_schedule_end(None)
+        assert not state.touched and not state.known
+        for rank, client in enumerate(clients):
+            part = [
+                k for k in prefix if sharded or placement.owner(k, len(clients)) == rank
+            ]
+            first = client.request.call_args_list[0]
+            if part:
+                assert first.args[:2] == ("touch", "r")
+                assert list(first.args[2]) == part
+            else:
+                assert first == call("poll")
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("threshold", [-1, True, "3", 65537])
+def test_arrival_rejects_invalid_threshold(threshold):
+    cfg = _config()
+    cfg.extra_config["direct_refresh_on_arrival_min_blocks"] = threshold
+    with pytest.raises(ValueError, match="direct_refresh_on_arrival_min_blocks"):
+        DirectGuardManager(cfg, client=Mock())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "default",
+        "tier",
+        "skip",
+        "hint",
+        "abort",
+        "waiting",
+        "untracked",
+        "window",
+        "disabled",
+        "failed",
+        "short",
+        "cap",
+        "cancel",
+        "resumable",
+        "lookahead",
+    ],
+)
+def test_arrival_skips_ineligible_or_cancelled_requests(case, clients, hint):
+    cfg = _config()
+    cfg.extra_config.update(
+        metadata_inventory_gate=True, direct_persistent=case == "waiting"
+    )
+    if case != "default":
+        cfg.extra_config["direct_refresh_on_arrival_min_blocks"] = 3
+    manager = DirectGuardManager(cfg)
+    try:
+        manager._local_ready.update(KEYS)
+        ctx = _ArrivalRequest()
+        req = ctx.status.req
+        if case == "tier":
+            ctx.load_tier_filter = TierFilter()
+        elif case == "skip":
+            req.skip_reading_external_kv = True
+        elif case == "hint":
+            ctx.kv_hints = msgspec.convert(hint, type=KvHintsEnvelope)
+        elif case == "abort":
+            req.is_finished = lambda: True
+        elif case == "untracked":
+            ctx._scheduler._req_status.clear()
+        elif case == "window":
+            ctx.status.config.kv_group_configs[0].sliding_window_size_in_chunks = 1
+        elif case == "lookahead":
+            ctx.status.config.num_hash_lookahead_tokens = 1
+        elif case == "resumable":
+            req.resumable = True
+        elif case == "disabled":
+            ctx._scheduler.access_mode.can_read = False
+        elif case == "failed":
+            ctx.status.load_failed = True
+        elif case == "short":
+            req.num_prompt_tokens = 191
+        elif case == "cap":
+            ctx.status.max_load_tokens = 191
+        manager.on_new_request(ctx)
+        assert bool(manager._requests["r"].touched) == (case == "cancel")
+        manager.on_request_finished(ctx)
+        manager.on_schedule_end(None)
+        for client in clients:
+            assert all(c.args[0] != "touch" for c in client.request.call_args_list)
+    finally:
+        manager.shutdown()
 
 
 class _CompletedRequest(ReqContext):

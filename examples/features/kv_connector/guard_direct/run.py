@@ -183,6 +183,9 @@ def config_for(sock, digest, budget):
             "direct_rank_local": rank_local(),
             "direct_skip_ready": enabled("DIRECT_SKIP_READY"),
             "direct_refresh_on_finish": enabled("DIRECT_REFRESH_ON_FINISH", "0"),
+            "direct_refresh_on_arrival_min_blocks": int(
+                os.getenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "0")
+            ),
             "direct_rank_nics": enabled("DIRECT_RANK_NICS"),
             "metadata_max_keys_per_request": 524288,
             "metadata_query_batch_keys": 32768,
