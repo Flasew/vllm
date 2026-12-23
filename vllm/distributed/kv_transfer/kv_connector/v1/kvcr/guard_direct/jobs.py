@@ -1,58 +1,50 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-key API completion is distinct from safe GPU reservation release."""
+"""A native completion alone does not release GPU pages for reuse."""
 
 import time
 from collections import deque
-from concurrent.futures import Future
 from dataclasses import dataclass, field
+
+from vllm.v1.kv_offload.base import TransferResult
 
 
 class GPUHazards:
-    """Keep the framework's pages reserved until a failed transfer quiesces."""
+    """A failed transfer can still touch both source and destination rows."""
 
     def __init__(self, agent, labels):
-        self.labels = frozenset(labels)
-        self.agent = agent
+        self.agent, self.labels = agent, frozenset(labels)
         self.active = {}
 
     def observe(self, error):
+        from kvcr.types import TransferError
+
+        if not isinstance(error, TransferError):
+            raise error
         if error.state not in ("uncertain", "quiesced"):
             raise ValueError("Unknown transfer hazard state")
-        regions = []
+        refs = []
         if error.destination_owner == "framework":
-            regions.extend(error.destination_regions or ())
+            refs.extend(error.destination_regions or ())
         owners = error.source_owners or {}
-        for key, refs in (error.source_blocks or {}).items():
+        for key, regions in (error.source_blocks or {}).items():
             if owners.get(key) == "framework":
-                regions.extend(refs)
-        if not regions:
+                refs.extend(regions)
+        if not refs:
             return
         indices = set()
-        for ref in regions:
+        for ref in refs:
             if ref.end_point_name != self.agent or ref.label not in self.labels:
                 raise RuntimeError("Unrecognized framework GPU hazard reference")
             indices.add(int(ref.element_index))
-        token = error.op_handle
         if error.state == "uncertain":
-            self.active.setdefault(token, set()).update(indices)
+            self.active.setdefault(error.op_handle, set()).update(indices)
         else:
-            self.active.pop(token, None)
+            self.active.pop(error.op_handle, None)
 
     def blocks(self, indices):
         return any(not held.isdisjoint(indices) for held in self.active.values())
-
-
-@dataclass
-class DirectResult:
-    job_id: int
-    success: bool
-    transfer_size: int
-    transfer_time: float
-    kind: str
-    failed_block_ids: tuple[int, ...] = ()
-    failed_keys: tuple[bytes, ...] = ()
 
 
 @dataclass
@@ -62,71 +54,38 @@ class IOJob:
     request_id: str
     mapping: dict
     ready_event: object
-    hint: object
     page_bytes: int
-    submitted_ns: int = field(default_factory=time.monotonic_ns)
-    ready_ns: int | None = None
-    first_api_ns: int | None = None
-    last_api_ns: int | None = None
-    pending_keys: set = field(init=False)
-    batches: dict = field(default_factory=dict)
-    failed: set = field(default_factory=set)
-    unsent: list = field(init=False)
     full_mapping: dict | None = None
+    submitted: float = field(default_factory=time.monotonic)
+    failed: bool = False
     stripes: deque[dict] = field(default_factory=deque)
-    exchanges: list[Future] = field(default_factory=list)
-    exchange_failed: bool = False
+    exchanges: list = field(default_factory=list)
     local_remaining: int = 0
 
     def __post_init__(self):
         self.pending_keys = set(self.mapping)
         self.unsent = list(self.mapping)
 
-    def add_operation(self, handle, keys):
-        keys = set(keys)
-        if handle in self.batches or not keys <= self.pending_keys:
-            raise ValueError("Invalid native batch ownership")
-        self.batches[handle] = keys
-        if self.first_api_ns is None:
-            self.first_api_ns = time.monotonic_ns()
-
-    def complete(self, handle, entries):
-        remaining = self.batches.get(handle)
-        if remaining is None or not set(entries) <= remaining:
-            raise ValueError("Unknown/duplicate native completion key")
-        for key, entry in entries.items():
-            if not entry.success:
-                self.failed.add(key)
-            self.pending_keys.remove(key)
-            remaining.remove(key)
-        self.last_api_ns = time.monotonic_ns()
-        if not remaining:
-            del self.batches[handle]
-
-    @property
-    def successful(self):
-        return len(self.mapping) - len(self.pending_keys) - len(self.failed)
+    def ready(self):
+        if self.ready_event is not None and self.ready_event.query():
+            self.ready_event = None
+        return self.ready_event is None
 
     def try_result(self, hazards, visibility):
-        """Release a vLLM job only after DMA and all local TP writes finish."""
-        if self.pending_keys or self.batches or self.stripes:
+        if self.pending_keys or self.stripes:
             return None
         rows = self.full_mapping or self.mapping
         if hazards.blocks(rows.values()) or any(not f.done() for f in self.exchanges):
             return None
         if self.full_mapping is None and self.kind == "load":
             visibility.complete_reads()
-        # Inspect every future so a rank failure never masks a transport error.
-        for future in self.exchanges:
-            if not future.result():
-                self.exchange_failed = True
-        failed = rows if self.exchange_failed else self.failed
-        return DirectResult(
+        # Read every future so one failed rank cannot mask a transport exception.
+        outcomes = [f.result() for f in self.exchanges]
+        if self.failed or not all(outcomes):
+            return TransferResult(self.job_id, False)
+        return TransferResult(
             self.job_id,
-            not failed,
-            self.successful * self.page_bytes,
-            (time.monotonic_ns() - self.submitted_ns) / 1e9,
-            self.kind,
-            tuple(sorted({rows[k] for k in failed})) if self.kind == "load" else (),
-            tuple(k for k in rows if k in failed) if failed else (),
+            True,
+            len(self.mapping) * self.page_bytes,
+            time.monotonic() - self.submitted,
         )

@@ -11,7 +11,60 @@ from pathlib import Path
 
 import numpy as np
 
-from .placement import from_config
+from .placement import PACKED_BLOCK_TOKENS, from_config
+
+
+def validate_page_span(config, *, required=False):
+    block = config.extra_config.get("router_hint_block_size")
+    if block is None and not required:
+        return None
+    unit = config.cache.tokens_per_hash
+    if (
+        type(block) is not int
+        or block <= 0
+        or type(unit) is not int
+        or unit <= 0
+        or block % unit
+        or config.cache.blocks_per_chunk != 1
+        or len(config.groups) != 1
+        or config.groups[0].tokens_per_block != block
+        or (
+            not config.extra_config.get("direct_rank_local")
+            and block != PACKED_BLOCK_TOKENS
+        )
+    ):
+        raise ValueError(
+            "Direct requires one aligned KV group matching router_hint_block_size"
+        )
+    return block
+
+
+class BlockPositions:
+    """Only unambiguous, complete vLLM pages may be supplied by a peer."""
+
+    def __init__(self, block_size, limit):
+        self.block_size, self.limit = block_size, limit
+        self.ends, self.keys = {}, {}
+
+    def observe(self, key, end):
+        if type(end) is not int or end <= 0 or end % self.block_size:
+            end = None
+        old = self.ends.get(key)
+        if old is not None and old != end:
+            self.keys[old] = None
+            end = None
+        if end is not None:
+            if end not in self.keys and len(self.keys) >= self.limit:
+                raise BufferError("direct position bound exceeded")
+            if self.keys.setdefault(end, key) != key:
+                self.keys[end] = None
+        self.ends[key] = end
+
+    def allows(self, key):
+        return self.keys.get(self.ends.get(key)) == key
+
+    def release(self, key):
+        self.ends.pop(key, None)
 
 
 class PackedLayout:
@@ -31,10 +84,9 @@ class PackedLayout:
         ):
             raise ValueError("Single-copy Guard requires one packed tensor")
         self.caches = caches
-        self.group_ids = (config.groups[0].group_id,)
-        self.group_suffix = self.group_ids[0].to_bytes(4, "big")
-        self.device_index = int(caches.tensors[0].tensor.device.index)
-        self.count = int(caches.tensors[0].tensor.shape[0])
+        self.group_suffix = config.groups[0].group_id.to_bytes(4, "big")
+        first = caches.tensors[0].tensor
+        self.device_index, self.count = first.device.index, first.shape[0]
         self.regions = []
         for i, ref in enumerate(caches.group_data_refs[0]):
             tensor = caches.tensors[ref.tensor_idx].tensor
@@ -138,10 +190,9 @@ class GPUVisibility:
     _TO_OWNER = 100
 
     def __init__(self, ordering, options, flush):
-        self.ordering = int(ordering)
-        self.options = int(options)
+        self._needs_flush = ordering < self._TO_OWNER
         self._flush = flush
-        if self.ordering < self._TO_OWNER and not self.options & self._HOST_FLUSH:
+        if self._needs_flush and not options & self._HOST_FLUSH:
             raise RuntimeError("GPU cannot prove owner visibility for GPUDirect writes")
 
     @classmethod
@@ -149,7 +200,6 @@ class GPUVisibility:
         library = ctypes.CDLL("libcuda.so.1")
         get = library.cuDeviceGetAttribute
         get.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
-        get.restype = ctypes.c_int
 
         def attribute(number):
             value = ctypes.c_int()
@@ -159,24 +209,12 @@ class GPUVisibility:
             return value.value
 
         def flush():
-            function = library.cuFlushGPUDirectRDMAWrites
-            function.argtypes = [ctypes.c_int, ctypes.c_int]
-            function.restype = ctypes.c_int
-            code = function(0, cls._TO_OWNER)  # CURRENT_CTX
+            code = library.cuFlushGPUDirectRDMAWrites(0, cls._TO_OWNER)  # CURRENT_CTX
             if code:
                 raise RuntimeError(f"cuFlushGPUDirectRDMAWrites failed: {code}")
 
         return cls(attribute(cls._ORDERING), attribute(cls._FLUSH_OPTIONS), flush)
 
     def complete_reads(self):
-        if self.ordering < self._TO_OWNER:
+        if self._needs_flush:
             self._flush()
-
-    def proof(self):
-        return dict(
-            gpudirect_write_ordering=self.ordering,
-            gpudirect_flush_options=self.options,
-            visibility="native_owner_ordering"
-            if self.ordering >= self._TO_OWNER
-            else "cuFlushGPUDirectRDMAWrites_TO_OWNER",
-        )

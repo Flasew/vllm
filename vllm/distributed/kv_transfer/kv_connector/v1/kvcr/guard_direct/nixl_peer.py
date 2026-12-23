@@ -73,10 +73,7 @@ class NixlFanout:
         self.failed = False
         self.active = []
         self.seq = 0
-        self.nbytes = 0
-        self.calls = 0
-        self.sgl = os.getenv("DIRECT_PEER_SGL", "1")
-        self.agent = a = _create_agent(rank, self.sgl)
+        self.agent = a = _create_agent(rank, os.getenv("DIRECT_PEER_SGL", "1"))
         (reg,) = layout.regions
         addr, size, dev, count = (
             reg[k] for k in ("addr", "size", "device_Id", "count")
@@ -99,10 +96,6 @@ class NixlFanout:
             self.desc[r] = a.prep_xfer_dlist(name, table, mem_type="VRAM")
             self.counts[r] = rows
         self._barrier(b"init")
-        print(
-            f"PEER_READY {rank} UCX tcp/lo,cuda_copy,cuda_ipc WRITE SGL {self.sgl}",
-            flush=True,
-        )
 
     def _gather(self, payload):
         buf = msgspec.msgpack.encode(payload)
@@ -173,8 +166,6 @@ class NixlFanout:
                 self.active.append(h)
                 if a.transfer(h) not in ("PROC", "DONE"):
                     raise RuntimeError("Peer submission failed")
-                self.calls += 1
-                self.nbytes += len(take) * self.layout.page_bytes
         while self.active:
             for h in self.active.copy():
                 state = a.check_xfer_state(h)
@@ -203,4 +194,3 @@ class NixlFanout:
         self.agent.deregister_memory(self.reg)
         for sock in self.sockets.values():
             sock.close()
-        print("PEER_DONE", self.rank, self.calls, self.nbytes, flush=True)

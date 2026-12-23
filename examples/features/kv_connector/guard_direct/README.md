@@ -11,15 +11,30 @@ one layout for every replica in a pool. There is no CPU primary.
 
 This branch extends vLLM **0.35.0** through the existing
 `OffloadingConnector` and `OffloadingSpec` extension points. The
-[KVCR service](https://github.com/Flasew/kvcr/tree/guard-direct/single-endpoint)
+matching single-endpoint KVCR service
 owns peer routing, leases and shard placement. Install it separately
 only on hosts using Direct Guard. The connector is derived from the
 [original Direct adapter](https://github.com/hxieustc/vllm/tree/239b61aae8ab62114a8543891c769ca6f0d664e0/vllm/distributed/kv_transfer/kv_connector/v1/kvcr/guard_direct).
 
 ## Installation
 
+Use KVCR with single-endpoint Guard, recovered inventory and the hint
+routing helpers. Local reads require `query(..., expected_layout=...)` to
+check the pieces of each packed block, including blocks imported by
+prefetch. Remote demand reads additionally require
+`probe(..., confirm=True)` on paired KVCR builds. If the worker lacks
+confirmation support, it can still use local hits and background prefetch.
+A router hint alone can never authorize a remote load.
+
+The manager forwards request hints once. KVCR interprets the actions,
+routes them to the appropriate ranks and checks the lifetime of remote
+answers. The manager uses the answers to select a contiguous prefix and
+vLLM assigns the destination GPU pages. A pending lookup can be retried
+without repeating the hint. Independent actions can also go directly to
+Guard. Register new actions that use an existing delivery mode in KVCR.
+
 Use matching installations on every node. With a vLLM 0.35.0 build
-environment and a checkout of each branch, install KVCR and this fork
+environment and both compatible source trees, install KVCR and patched vLLM
 from the vLLM repository root. Use a dedicated environment.
 
 ```bash
@@ -77,6 +92,16 @@ cannot move between shards. Check each shard individually. A skewed
 hash distribution in replicated mode can fill one early. Changing TP requires a fresh
 service and empty pools.
 
+### Request and store handling
+
+All offered rows are submitted. Inventory is polled after both successful
+and failed stores.
+`DIRECT_ASYNC_NIXL=1` allows eligible replicated MLA fanout to complete
+via the asynchronous worker path. Every replica still waits for all required
+owner completions. Explicit router hints travel over the metadata channel
+before a query. The load carries the confirmed request scope without
+resubmitting those hints.
+
 ### Host cache recency
 
 GPU prefix hits can bypass Guard reads and writes. Under cache pressure,
@@ -119,18 +144,16 @@ export DIRECT_INSTANCE_PORT=17771 DIRECT_PRIVATE_BASE=27771
 export DIRECT_TP_SIZE=4
 export DIRECT_RANK_DEVICES=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1
 export VLLM_KV_CACHE_LAYOUT=BLHNC DIRECT_MLA_SINGLE=1 DIRECT_RANK_NICS=1
-export DIRECT_MLA_FANOUT=nixl DIRECT_ASYNC_NIXL=1 DIRECT_SKIP_READY=1
-export DIRECT_SAFE_STORE_SKIP=0 DIRECT_MLA_PREFETCH=0 DIRECT_BATCH_LOOKUP=1
+export DIRECT_MLA_FANOUT=nixl DIRECT_ASYNC_NIXL=1
 export DIRECT_PEER_SGL=1 OPENBLAS_NUM_THREADS=1
 unset DIRECT_POOL_GIB_PER_RANK
 python3 -B examples/features/kv_connector/guard_direct/run.py --smoke
 ```
 
-The smoke test uses a 4 GiB host budget. Require one `DIRECT_READY` and
-`DIRECT_BYTES_VERIFIED` per GPU, duplicate suppression, missing-owner
-failure on every rank and a final `DIRECT_SMOKE_PASS`. Check each
-`DIRECT_READY` for zero primary bytes and the expected Python and libc
-UCX device. Use the instance IP to serve matching remote peers.
+The smoke test uses a 4 GiB host budget and checks for zero CPU primary
+bytes. Require `DIRECT_BYTES_VERIFIED` per GPU, missing-owner failure on
+every rank and a final `DIRECT_SMOKE_PASS`. Use the instance IP to serve
+matching remote peers.
 Loopback is sufficient for the local smoke test. One public control
 port defaults to 17771. Reserve a non-overlapping loopback range of TP
 ports for each instance sharing a network namespace. The service
@@ -163,24 +186,53 @@ per rank. The source waits for eviction. Require `DIRECT_SMOKE_PASS` on
 both hosts. For replicated KV use the original MLA settings with
 `DIRECT_RANK_LOCAL=0` and run the same two commands.
 
-## GLM benchmark example
+## Serving a local checkpoint
 
-To launch a separate local benchmark server using a trusted
-[GLM-5.3-NVFP4 snapshot](https://huggingface.co/RadixArk/GLM-5.3-NVFP4/tree/6e389189d564d9d3e4ea7fa284fe91f136d8ae2a),
-retain the rank map, unset `DIRECT_RANK_LOCAL` and set the aggregate host budget.
+For a supported packed checkpoint, keep the device map and placement settings
+from the smoke test. Choose a total pool budget that fits the host, then pass
+any additional server arguments after the checkpoint directory. For example,
+to run replicated 64-token MLA, set `DIRECT_RANK_LOCAL=0` and use
 
 ```bash
-export DIRECT_POOL_GIB=640
-bash examples/features/kv_connector/guard_direct/launch_packed.sh /path/to/GLM-5.3-NVFP4
+export DIRECT_POOL_GIB=64 DIRECT_MLA_SINGLE=1
+bash examples/features/kv_connector/guard_direct/launch_packed.sh /path/to/model --kv-cache-dtype fp8_ds_mla
 ```
 
-This shell example retains the synthetic MTP acceptance setting of 3.61
-tokens for benchmarking. It changes generated output. Its maximum of four
-active sequences is a workload choice independent of TP. The external
-Dynamo replay wrapper has separate event, routing and GPU-block settings.
-Neither shell command starts a distributed replay.
+For sharded KV, set `DIRECT_RANK_LOCAL=1`, `DIRECT_MLA_SINGLE=0` and
+`DIRECT_BLOCK_TOKENS` to the model's cache block size. Supply a compatible KV
+dtype. The script binds to loopback by default. It leaves generation,
+speculative decoding and parser choices to the deployment. Every peer must use
+the same model revision, page geometry and cache format.
 
 ## Using router hints
+
+The connector spans two processes. The scheduler needs a prefix length
+before it can allocate pages. The workers hold the KVCR clients that can
+check residency and transfer data. A request with a remote hit follows
+this path. The query can be retried without resending the hint.
+
+```mermaid
+sequenceDiagram
+    participant R as Router
+    participant S as vLLM scheduler + manager
+    participant W as Workers + KVCR clients
+    participant G as Peer Guard
+    R->>S: Prompt + kv.fetch
+    S->>W: Forward hint once per request
+    S->>W: Query eligible block keys
+    W->>G: Confirm remote availability
+    G-->>W: Which blocks are still present
+    W-->>S: Status and expiry across required ranks
+    Note over S: Select prefix and allocate GPU pages
+    S->>W: Load keys into these GPU pages
+    W->>G: Claim source blocks
+    G->>W: Transfer KV to destination GPUs
+    W-->>S: Load completion or failure
+    Note over R,G: Independent alternative
+    R->>G: kv.prefetch sent directly to the source
+    G->>W: Ask destination KVCR to stage the blocks
+    W->>G: Pull blocks into destination Guard
+```
 
 Run the two peers with matching TP width, model revision, packed cache
 layout, hash function and hash seed. Set `PYTHONHASHSEED` consistently before
@@ -246,7 +298,10 @@ required shard. If the probe queue is full the affected lookup batch misses.
 Only replicated MLA uses GPU fanout. In rank-local mode each transfer
 terminates at its own GPU. Evictions and moves are per shard. A failed
 transfer may leave partial residency, which cannot satisfy a full hit.
-Failed loads enter vLLM's recompute path. A remote hit never establishes a
+The default asynchronous path reports failed loads for recomputation.
+If a previously confirmed hit expires before allocation, all ranks skip
+the copy. An expedited synchronous load must instead stop before compute,
+since that step already depends on the pages. A remote hit never establishes a
 local Guard residency. The legacy per-rank port layout remains local-only
 for request hints.
 
@@ -278,6 +333,4 @@ With KVCR installed, run the CPU checks from the vLLM repository root.
 .venv/bin/python -m pytest -q tests/v1/kv_connector/unit/test_kvcr_direct.py
 ```
 
-Use `run.py --smoke` for GPU validation and `run.py --bench` for the
-restore microbenchmark in this example directory. Both need the device
-map and layout settings shown above.
+Use `run.py --smoke` for GPU validation with the device map and layout above.

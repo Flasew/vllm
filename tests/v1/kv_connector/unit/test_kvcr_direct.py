@@ -6,13 +6,36 @@
 import importlib.util
 from contextlib import closing
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import msgspec
 import pytest
+
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
+    connector,
+    metadata,
+    placement,
+    spec,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.layout import (
+    BlockPositions,
+    PackedLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.manager import (
+    DirectGuardManager,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata import (
+    RankQuorum,
+    Response,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.worker import (
+    DirectGuardWorker,
+    DirectIOActor,
+)
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -24,6 +47,7 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
     TierFilter,
+    TransferResult,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
@@ -36,32 +60,149 @@ from vllm.v1.kv_offload.config import (
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
-from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
-    connector,
-    metadata,
-    placement,
-    spec,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.hint_scope import (
-    HintScope,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.layout import (
-    PackedLayout,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.manager import (
-    DirectGuardManager,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata import (
-    RankQuorum,
-    Response,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.worker import (
-    DirectIOActor,
-)
-
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("kvcr") is None, reason="KVCR is not installed"
 )
+
+
+@pytest.fixture
+def actor():
+    actor = DirectIOActor(_config(), SimpleNamespace(labels=("p0",)))
+    actor.client = Mock()
+    actor.client.poll_completed.return_value = []
+    return actor
+
+
+def _worker_query(actor, keys):
+    request = metadata.Request(id=1, kind="query", keys=keys, request_id="req")
+    reply = Response(1)
+    actor._dispatch(request, reply)
+    return reply
+
+
+def test_worker_probe_shares_poll_with_transfers(actor, hint, monkeypatch):
+    import kvcr.types as kt
+
+    keys = [b"local", b"peer", b"peer", b"absent"]
+    local = (kt.QueryStatus.HIT, kt.CacheTier.LOCAL_G2)
+    remote = (kt.QueryStatus.FETCHABLE, kt.CacheTier.REMOTE_G2)
+    now = 1.0
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    actor._probe_ttl = 0.02
+    actor.client.query.return_value = [local]
+    actor.client.probe.return_value = 11
+    assert _worker_query(actor, keys[:1]).statuses == [["HIT", "LOCAL_G2"]]
+    actor.client.query.assert_called_once_with(keys[:1], None, expected_layout=["p0"])
+    actor.client.probe.assert_not_called()
+    monkeypatch.setattr(kt, "OpEntryResult", SimpleNamespace(confirmation=None))
+    actor._dispatch(metadata.Request(0, "hint", "req", hint=hint), Response(0))
+    actor.client.query.return_value = [local, remote, remote, remote]
+    for _ in range(2):
+        assert (
+            _worker_query(actor, keys).statuses
+            == [["HIT", "LOCAL_G2"]] + [["FETCHING", "REMOTE_G2"]] * 3
+        )
+    remote_call = call(
+        [b"peer", b"absent"], request_id="req", expected_layout=["p0"], confirm=True
+    )
+    assert actor.client.probe.call_args_list.count(remote_call) == 1
+    proof = _proof(0)
+    result = SimpleNamespace(success=True, confirmation=proof)
+    store = SimpleNamespace(failed=False, pending_keys={b"other"})
+    actor.operation_jobs[12] = store, {b"other"}
+    actor.client.poll_completed.return_value = [
+        (
+            11,
+            {
+                b"peer": result,
+                b"absent": SimpleNamespace(success=True, confirmation=None),
+            },
+        ),
+        (12, {b"other": result}),
+    ]
+    actor._poll()
+    actor.client.poll_completed.return_value = []
+    reply = _worker_query(actor, keys)
+    assert reply.statuses == [
+        ["HIT", "LOCAL_G2"],
+        ["FETCHABLE", "REMOTE_G2"],
+        ["FETCHABLE", "REMOTE_G2"],
+        ["MISS", None],
+    ]
+    assert reply.observations == [None, proof, proof, None]
+    assert not store.pending_keys and not actor.operation_jobs and not actor._probe_jobs
+    now += 0.021
+    actor.client.query.return_value[0] = (kt.QueryStatus.MISS, None)
+    assert _worker_query(actor, keys).statuses[:2] == [
+        ["MISS", None],
+        ["FETCHING", "REMOTE_G2"],
+    ]
+
+
+def test_worker_probe_batch_limit_and_local_compatibility(actor, hint, monkeypatch):
+    import kvcr.types as kt
+
+    monkeypatch.setattr(kt, "OpEntryResult", object)
+    actor._dispatch(metadata.Request(0, "hint", "req", hint=hint), Response(0))
+    actor.client.query.return_value = [(kt.QueryStatus.MISS, None)]
+    assert _worker_query(actor, [b"k"]).statuses == [["MISS", None]]
+    actor.client.query.assert_called_once_with([b"k"], None, expected_layout=["p0"])
+    actor.client.probe.assert_not_called()
+    monkeypatch.setattr(kt, "OpEntryResult", SimpleNamespace(confirmation=None))
+    actor._dispatch(metadata.Request(1, "hint", "req", hint=hint), Response(1))
+    keys = [i.to_bytes(2, "big") for i in range(257)]
+    actor.client.query.return_value = [
+        (kt.QueryStatus.FETCHABLE, kt.CacheTier.REMOTE_G2)
+    ] * len(keys)
+    actor.client.probe.side_effect = [11, 12]
+    assert _worker_query(actor, keys).statuses == [["FETCHING", "REMOTE_G2"]] * len(
+        keys
+    )
+    assert [c.args[0] for c in actor.client.probe.call_args_list] == [
+        keys[:256],
+        keys[256:],
+    ]
+
+
+def test_worker_partial_probe_admission_and_duplicates(actor):
+    from kvcr.types import CacheTier, QueryStatus
+
+    actor._probe_rows["req"] = {}
+    actor.client.probe.side_effect = [11, BufferError()]
+    keys = [i.to_bytes(2, "big") for i in range(257)]
+    batch = keys + [keys[0], keys[-1]]
+    actor.client.query.return_value = [
+        (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+    ] * len(batch)
+    wait, miss = ["FETCHING", "REMOTE_G2"], ["MISS", None]
+    assert _worker_query(actor, batch).statuses == [wait] * 256 + [miss, wait, miss]
+    assert set(actor._probe_rows["req"]) == set(keys[:256])
+
+
+def test_worker_discards_late_probes(actor, monkeypatch):
+    from kvcr.types import CacheTier, QueryStatus
+
+    now = 1.0
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    actor.client.query.return_value = [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
+    actor.client.probe.side_effect = [11, 12, BufferError()]
+    for _ in range(2):
+        actor._probe_rows["req"] = {}
+        assert _worker_query(actor, [b"k"]).statuses == [["FETCHING", "REMOTE_G2"]]
+        if actor.client.probe.call_count == 1:
+            actor._finish_request("req")
+            assert not actor._probe_rows
+    result = SimpleNamespace(success=True, confirmation=_proof(0))
+    actor.client.poll_completed.return_value = [(11, {b"k": result})]
+    actor._poll()
+    assert _worker_query(actor, [b"k"]).statuses == [["FETCHING", "REMOTE_G2"]]
+    now += 5.0
+    assert _worker_query(actor, [b"k"]).statuses == [["MISS", None]]
+    actor.client.poll_completed.return_value = [(12, {b"k": result})]
+    actor._poll()
+    assert _worker_query(actor, [b"k"]).statuses == [["MISS", None]]
+    assert _worker_query(actor, [b"busy"]).statuses == [["MISS", None]]
+    assert not actor._probe_jobs
 
 
 @pytest.fixture(scope="module")
@@ -330,19 +471,29 @@ def test_hint_requires_scoped_control_message(quorum, clients, hint):
         client.request.assert_not_called()
 
 
-def test_replaced_fetch_uses_last_valid_scope(hint):
-    action = hint["actions"][0]
-    hint["actions"].extend(
-        [
-            dict(action, payload=dict(action["payload"], block_hashes=[0])),
-            dict(action, payload=dict(action["payload"], no_retain="invalid")),
-        ]
-    )
-    scope = HintScope.create(_config(), hint, 32)
-    for i, key in enumerate(KEYS, 1):
-        scope.observe(key, i * 64)
-    scope.flush()
-    assert [scope.allows(k) for k in KEYS] == [False, True, False, False]
+@pytest.mark.parametrize("end", [None, 0, -64, 63, 65])
+def test_remote_position_requires_a_whole_block(end):
+    positions = BlockPositions(64, 4)
+    positions.observe(KEYS[0], end)
+    assert not positions.allows(KEYS[0])
+
+
+def test_remote_position_conflicts_and_reuse():
+    positions = BlockPositions(64, 4)
+    first, other, moved, stable = KEYS
+    positions.observe(first, 64)
+    positions.observe(first, 64)
+    assert positions.allows(first)
+    positions.observe(other, 64)
+    assert not positions.allows(first) and not positions.allows(other)
+    positions.observe(moved, 128)
+    positions.observe(moved, 192)
+    assert not positions.allows(moved)
+    positions.observe(stable, 256)
+    positions.release(stable)
+    assert not positions.allows(stable)
+    positions.observe(stable, 256)
+    assert positions.allows(stable)
 
 
 class _ArrivalRequest(ReqContext):
@@ -701,13 +852,31 @@ def test_sharded_load_requires_every_slice(clients, block, hint):
         assert manager.lookup(first, ctx) == LookupResult.HIT
         assert manager.lookup(second, ctx) == LookupResult.HIT
         spec = manager.prepare_load(keys, ctx)
-        assert spec.keys == keys and spec.local_only == (0,)
+        assert spec.keys == keys and spec.local_only == (0,) and not spec.stale
         now = 5.0 - (len(clients) - 1) / 4
+        # Expiry can be detected during the same prefix scan or at allocation.
+        if len(clients) > 1:
+            assert manager.lookup(KEYS[2], ctx) == LookupResult.RETRY
+        assert manager.prepare_load(keys, ctx).stale
         assert manager.lookup(second, ctx) == LookupResult.RETRY
         with pytest.raises(ValueError, match="lacks confirmed"):
             manager.prepare_load(keys, ctx)
     finally:
         manager.shutdown()
+
+
+def test_stale_load_fails_without_dma_or_fanout():
+    worker = DirectGuardWorker.__new__(DirectGuardWorker)
+    worker.actor = Mock(error=None, completed=Queue())
+    worker._active, worker._finished, worker._load_deadlines = set(), {}, {}
+    worker.overlap_nixl = True
+    stale = spec.DirectSpec(KEYS, "r", stale=True)
+    assert worker.submit_load(7, stale, None)
+    assert worker.get_finished() == [TransferResult(7, False)]
+    assert not worker._active and not worker._load_deadlines
+    with pytest.raises(RuntimeError, match="synchronous load"):
+        worker.submit_load(8, stale, None, expedited=True)
+    worker.actor.incoming.put.assert_not_called()
 
 
 def test_sharded_query_rejects_mixed_or_unproven_sources(clients, hint):
@@ -769,5 +938,88 @@ def test_sharded_source_restart_expires_all_remote_blocks(clients, hint):
         assert set(state.queued) == {KEYS[1]}
         assert state.deferred_requery == {KEYS[3]}
         assert validate(old) is None
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("replicated", [True, False])
+def test_placement_uses_transfer_config(monkeypatch, replicated):
+    from vllm.config.kv_transfer import KVCacheAccess
+
+    # A stale process environment must not determine the new instance's layout.
+    monkeypatch.setenv("DIRECT_MLA_FANOUT", "" if replicated else "nixl")
+    cfg = SimpleNamespace(kv_connector_extra_config={"direct_mla_single": replicated})
+    access = connector.KVCRDirectGuardConnector.kv_cache_access(cfg)
+    assert access & KVCacheAccess.REGISTERS
+    assert bool(access & KVCacheAccess.EXPORTS_FABRIC) == replicated
+
+
+def test_lookup_processes_replies_at_schedule_end(monkeypatch):
+    monkeypatch.setenv("DIRECT_DRAIN_BEFORE_LOOKUP", "1")
+    config = _config()
+    config.extra_config["metadata_inventory_gate"] = True
+    client = Mock()
+    client.request.side_effect = iter(range(10))
+    client.drain.return_value = []
+    manager = DirectGuardManager(config, client=client)
+    context = ReqContext("waiting")
+    key = KEYS[0]
+    try:
+        manager._local_ready.add(key)
+        assert manager.lookup(key, context) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        [rid] = manager._queries
+        client.drain.reset_mock()
+        client.drain.side_effect = [
+            [Response(id=rid, statuses=[["HIT", "LOCAL_G2"]])],
+            [],
+        ]
+        assert manager.lookup(key, context) == LookupResult.RETRY
+        client.drain.assert_not_called()
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, context) == LookupResult.HIT
+    finally:
+        manager.shutdown()
+
+
+def test_repeated_stores_keep_source_order_and_post_failure_barrier():
+    from vllm.v1.kv_offload.base import StoreTrigger
+
+    config = _config()
+    config.extra_config.update(metadata_inventory_gate=True, enable_telemetry=True)
+    client = Mock()
+    client.request.side_effect = iter(range(10))
+    client.drain.return_value = []
+    manager = DirectGuardManager(config, client=client)
+    context = ReqContext("repeated")
+    trigger = StoreTrigger.ON_COMPUTE
+    try:
+        manager.on_new_request(context)
+        manager._local_ready.update(KEYS[::2])
+        output = manager.prepare_store(KEYS, context, trigger=trigger)
+        assert output.keys_to_store == list(KEYS)
+        assert output.store_spec.keys == KEYS
+        other = ReqContext("overlapping")
+        manager.on_new_request(other)
+        second = manager.prepare_store(KEYS, other, trigger=trigger)
+        assert second.keys_to_store == list(KEYS)
+        assert second.store_spec.request_id == other.req_id
+        manager.complete_store(KEYS, other, trigger=trigger)
+        assert not manager._post_store_poll
+        manager.on_schedule_end(None)
+        old_poll = manager._poll_id
+        manager.complete_store(KEYS, context, trigger=trigger, success=False)
+        assert manager.has_pending_work()
+        client.drain.side_effect = [[Response(id=old_poll)], []]
+        manager.on_schedule_end(None)
+        assert manager.has_pending_work()
+        poll = manager._poll_id
+        assert poll is not None and poll != old_poll
+        removal = {"tier": "LOCAL_G2", "keys": [KEYS[0]], "removed": True}
+        client.drain.side_effect = [[Response(id=poll, events=[removal])], []]
+        manager.on_schedule_end(None)
+        assert not manager.has_pending_work()
+        assert KEYS[0] not in manager._local_ready
+        assert manager.lookup(KEYS[0], context) == LookupResult.MISS
     finally:
         manager.shutdown()

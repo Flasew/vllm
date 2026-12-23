@@ -91,12 +91,12 @@ def enabled(name, default="1"):
     return value == "1"
 
 
-def pool_budget(*, smoke=False, bench=False):
+def pool_budget(*, smoke=False):
     """Equal per-owner share of a host cap, rounded down to whole CPU pages."""
     if "DIRECT_POOL_GIB_PER_RANK" in os.environ:
         raise ValueError("Use DIRECT_POOL_GIB for the whole replica, not per rank")
-    if smoke or bench:
-        gib = 32 if bench else 4  # Workload budgets, independent of TP.
+    if smoke:
+        gib = 4
     else:
         raw = os.environ.get("DIRECT_POOL_GIB", "")
         if not (raw.isascii() and raw.isdecimal() and 1 <= int(raw) <= MAX_HOST_GIB):
@@ -181,7 +181,6 @@ def config_for(sock, digest, budget):
             "direct_persistent": "DIRECT_GUARD_DIR" in os.environ,
             "direct_mla_single": enabled("DIRECT_MLA_SINGLE", "0"),
             "direct_rank_local": rank_local(),
-            "direct_skip_ready": enabled("DIRECT_SKIP_READY"),
             "direct_refresh_on_finish": enabled("DIRECT_REFRESH_ON_FINISH", "0"),
             "direct_refresh_on_arrival_min_blocks": int(
                 os.getenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "0")
@@ -189,7 +188,6 @@ def config_for(sock, digest, budget):
             "direct_rank_nics": enabled("DIRECT_RANK_NICS"),
             "metadata_max_keys_per_request": 524288,
             "metadata_query_batch_keys": 32768,
-            "enable_telemetry": True,
         },
     }
 
@@ -398,15 +396,14 @@ def main():
     service = sys.argv[1:2] == ["--guard-service"]
     args = sys.argv[2:] if service else sys.argv[1:]
     external = "DIRECT_GUARD_DIR" in os.environ
-    bench = args == ["--bench"]
     peer_test = args == ["--smoke-source"] or (
         len(args) == 2 and args[0] == "--smoke-from"
     )
-    smoke = bench or peer_test or args == ["--smoke"]
+    smoke = peer_test or args == ["--smoke"]
     if (service and not external) or (smoke and external):
         raise ValueError(
             "DIRECT_GUARD_DIR is required for --guard-service "
-            "and incompatible with smoke/bench"
+            "and incompatible with smoke"
         )
     if smoke:
         command = [sys.executable, str(HERE / "smoke.py")]
@@ -421,8 +418,7 @@ def main():
     else:
         raise SystemExit(
             "usage: run.py --smoke | --smoke-source | --smoke-from tcp://HOST:PORT "
-            "| --bench | [--guard-service] -- python -m "
-            "vllm.entrypoints.openai.api_server --model ..."
+            "| [--guard-service] -- vllm serve /path/to/checkpoint ..."
         )
     tp = tp_size(command)
     devices = rank_devices(tp)
@@ -434,15 +430,13 @@ def main():
         raise ValueError("Set VLLM_KV_CACHE_LAYOUT=BLHNC for packed KV")
     if rank_local():
         block_tokens()
-        if enabled("DIRECT_MLA_PREFETCH", "0"):
-            raise ValueError("MLA prediction cannot be used with rank-local KV")
     else:
         if not enabled("DIRECT_MLA_SINGLE"):
             raise ValueError("Choose single-copy MLA or rank-local KV")
         if os.environ.get("DIRECT_MLA_FANOUT", "nixl") != "nixl":
             raise ValueError("Use DIRECT_MLA_FANOUT=nixl for replicated KV")
         os.environ.update(DIRECT_MLA_SINGLE="1", DIRECT_MLA_FANOUT="nixl")
-    budget = pool_budget(smoke=smoke, bench=bench)
+    budget = pool_budget(smoke=smoke)
     from packaging.specifiers import SpecifierSet
 
     requirements = {
@@ -534,7 +528,6 @@ def main():
         command += ["--kv-transfer-config", json.dumps(config)]
         env.update(
             DIRECT_RUN_DIR=directory,
-            DIRECT_BENCH="1" if bench else "0",
             KVCR_DIRECT_META_DIR=str(root / "rpc"),
         )
         if smoke:
