@@ -314,6 +314,17 @@ class DirectGuardManager(OffloadingManager):
         rows = query_rows(
             response, len(keys), state.read_remote and bool(state.hint_id)
         )
+        # A complete local batch shares one immutable status and query deadline.
+        if (
+            state.read_local
+            and not state.statuses
+            and not deferred
+            and response.statuses.count(list(_LOCAL_HIT)) == len(keys)
+            and self._clock() < deadline
+        ):
+            state.statuses = dict.fromkeys(keys, _LOCAL_HIT)
+            state.observations_expire_at = deadline
+            return
         for key, ((status, tier), proof) in zip(keys, rows, strict=True):
             if key in deferred or self._clock() >= deadline:
                 continue
