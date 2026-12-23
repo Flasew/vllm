@@ -23,7 +23,7 @@ from .metadata import MessageID, Request, Response, metadata_endpoint
 from .placement import owner, rank_devices, router_hash, stripes
 
 # Never release GPU registrations while native DMA could still reach them.
-_RETAINED_NONQUIESCENT_WORKERS = []
+_RETAINED_NONQUIESCENT_WORKERS = set()
 DIRECT_TRANSPORT = dict(
     UCX_TLS="rc,cuda_copy",
     UCX_MAX_RMA_RAILS="1",
@@ -401,22 +401,17 @@ class DirectIOActor(threading.Thread):
                     row = rows.get(key)
                     if row is None or row[0] != handle:
                         continue  # The request finished or was replaced.
-                    deadline = row[1]
                     proof = result.confirmation
-                    if (
-                        now >= deadline
-                        or not proof
-                        or proof.get("status")
-                        != ("FETCHABLE" if result.success else "MISS")
-                    ):
-                        proof = None
-                    if proof:
-                        deadline = min(
-                            deadline,
-                            proof["valid_until_monotonic"],
-                            proof["observed_at_monotonic"] + self._probe_ttl,
-                        )
-                    rows[key] = None, deadline if proof else float("inf"), proof
+                    expected = "FETCHABLE" if result.success else "MISS"
+                    if now >= row[1] or not proof or proof.get("status") != expected:
+                        rows[key] = None, float("inf"), None
+                        continue
+                    deadline = min(
+                        row[1],
+                        proof["valid_until_monotonic"],
+                        proof["observed_at_monotonic"] + self._probe_ttl,
+                    )
+                    rows[key] = None, deadline, proof
                 if not pending:
                     del self._probe_jobs[handle]
                 continue
@@ -483,14 +478,12 @@ class DirectIOActor(threading.Thread):
                 if self.client is not None:
                     self.client.close()
                     self.quiescent = True
-                if self.control is not None and self.quiescent:
-                    self.control.close()
             except BaseException:
                 self.error = (
                     (self.error or "") + "\nClose failed: " + traceback.format_exc()
                 )
             if not self.quiescent:
-                _RETAINED_NONQUIESCENT_WORKERS.append(self)
+                _RETAINED_NONQUIESCENT_WORKERS.add(self)
 
 
 class DirectGuardWorker(OffloadingWorker):
@@ -604,8 +597,7 @@ class DirectGuardWorker(OffloadingWorker):
         self.actor.wakeup.set()
         self.actor.join(120)
         if self.actor.is_alive() or not self.actor.quiescent:
-            if self.actor not in _RETAINED_NONQUIESCENT_WORKERS:
-                _RETAINED_NONQUIESCENT_WORKERS.append(self.actor)
+            _RETAINED_NONQUIESCENT_WORKERS.add(self.actor)
             raise RuntimeError(
                 "Direct Guard retains GPU buffers until native quiescence"
             )

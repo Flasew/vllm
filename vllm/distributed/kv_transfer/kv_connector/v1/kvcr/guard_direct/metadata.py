@@ -199,7 +199,7 @@ class RankQuorum:
             ]
         else:
             ids = [c.request(kind, request_id, keys) for c in clients]
-        if len(set(ids)) != 1:
+        if ids.count(ids[0]) != len(ids):
             raise RuntimeError("Direct metadata rank sequence diverged")
         if kind == "hint":
             self.hinted.add(request_id)
@@ -207,7 +207,8 @@ class RankQuorum:
             self.hinted.discard(request_id)
         # Finish and ID reuse may arrive before preceding replies drain.
         hinted = kind == "query" and request_id in self.hinted
-        self.pending[ids[0]] = {}, order, hinted, len(keys) if kind == "query" else 0
+        count = len(keys) if kind == "query" else 0
+        self.pending[ids[0]] = [None] * len(clients), order, hinted, count
         return ids[0]
 
     def _events(self, rank, events):
@@ -285,17 +286,16 @@ class RankQuorum:
         for rank, client in enumerate(self.clients):
             for response in client.drain():
                 received = self.pending[response.id][0]
-                if rank in received:
+                if received[rank] is not None:
                     raise ValueError("Duplicate metadata response from one TP worker")
                 received[rank] = response
         ready = []
         while self.pending:
             number = next(iter(self.pending))
             replies, order, hinted, count = self.pending[number]
-            if len(replies) < len(self.clients):
+            if not all(replies):
                 break
-            ordered = [replies[i] for i in range(len(self.clients))]
-            ready.append(self._merge(ordered, order, hinted=hinted, count=count))
+            ready.append(self._merge(replies, order, hinted=hinted, count=count))
             del self.pending[number]
         return ready
 

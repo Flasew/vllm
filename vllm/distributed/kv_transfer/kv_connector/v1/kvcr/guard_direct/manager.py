@@ -49,11 +49,10 @@ class _RequestState:
     deferred_requery: set = field(default_factory=set)
     touched: dict = field(default_factory=dict)
     known: set = field(default_factory=set)
-    hint: dict | None = None
+    pending_hint: dict | None = None
     readiness: "RequestReadiness | None" = None
     positions: BlockPositions | None = None
     hint_id: str | None = None
-    hint_pending: bool = False
     load_failed: bool = False
     observations_expire_at: float = 0.0
 
@@ -125,8 +124,7 @@ class DirectGuardManager(OffloadingManager):
             )
         self._client = client
         self._requests: dict[str, _RequestState] = {}
-        self._queries = {}
-        self._controls = set()
+        self._queries = {}  # Pending reply ID -> query context, or None for a barrier.
         self._finishes = deque()
         self._events = []
         self._poll_id = None
@@ -154,7 +152,7 @@ class DirectGuardManager(OffloadingManager):
                 tiers.allows(Medium.CPU, Locality.REMOTE),
             )
             self._requests[rid] = state
-        if state.hint is None and req_context.kv_hints is not None:
+        if not state.hint_id and req_context.kv_hints is not None:
             from kvcr.hints.readiness import RequestReadiness
 
             hint = msgspec.to_builtins(req_context.kv_hints)
@@ -164,7 +162,7 @@ class DirectGuardManager(OffloadingManager):
                 state.positions = BlockPositions(block, self._max_keys)
             # A cancelled job may still drain after vLLM reuses its ID.
             state.hint_id = f"direct-{uuid4().hex}"
-            state.hint, state.hint_pending = hint, True
+            state.pending_hint = hint
         return state
 
     def _expire_observations(self, state):
@@ -210,7 +208,7 @@ class DirectGuardManager(OffloadingManager):
             return LookupResult.MISS
         if self._initial_inventory:
             return LookupResult.RETRY
-        if self._inventory_gate and state.hint is None and key not in self._local_ready:
+        if self._inventory_gate and not state.hint_id and key not in self._local_ready:
             return LookupResult.MISS
         if state.positions:
             state.positions.observe(key, req_context.get_offload_key_position(key))
@@ -259,17 +257,15 @@ class DirectGuardManager(OffloadingManager):
         """Touch only a contiguous published prompt prefix before scheduling."""
         if not self._inventory_gate or self._initial_inventory or not state.read_local:
             return
-        if state.hint is not None or state.load_failed or state.known:
+        if state.hint_id or state.load_failed or state.known:
             return
         scheduler = getattr(ctx, "_scheduler", None)
         if scheduler is None or not scheduler._offloading_enabled:
             return
+        if not scheduler.access_mode.can_read:
+            return
         status = scheduler._req_status.get(ctx.req_id)
-        if (
-            not scheduler.access_mode.can_read
-            or not status
-            or status.req_context is not ctx
-        ):
+        if not status or status.req_context is not ctx:
             return
         req, cfg = status.req, status.config
         if status.finished_signaled or status.load_failed or req.is_finished():
@@ -352,15 +348,12 @@ class DirectGuardManager(OffloadingManager):
         positions = ctx._offload_key_positions
         if not positions or len(positions) > self._max_keys:
             return ()
-        counts = (
-            ctx.num_computed_tokens,
-            ctx.num_in_flight_tokens,
-            ctx.num_prompt_tokens,
-            ctx.num_tokens,
-        )
-        if any(type(n) is not int or n < 0 for n in counts):
+        computed, inflight = ctx.num_computed_tokens, ctx.num_in_flight_tokens
+        prompt, total = ctx.num_prompt_tokens, ctx.num_tokens
+        if any(
+            type(n) is not int or n < 0 for n in (computed, inflight, prompt, total)
+        ):
             return ()
-        computed, inflight, prompt, total = counts
         limit = min(computed - inflight, max(prompt, total - 1))
         prefix = [k for k, end in positions.items() if 0 < end <= limit]
         return tuple(sorted(prefix, key=positions.__getitem__))
@@ -370,7 +363,7 @@ class DirectGuardManager(OffloadingManager):
             raise BufferError("direct finish queue bound exceeded")
         rid = req_context.req_id
         state = self._requests.pop(rid, None)
-        pending = state.hint if state and state.hint_pending else None
+        pending = state.pending_hint if state else None
         native = state.hint_id if state else None
         self._finishes.append(
             (native or rid, pending, self._completed_prefix(req_context, state))
@@ -391,7 +384,7 @@ class DirectGuardManager(OffloadingManager):
             return
         # Use the same wire contract for the merged reply and individual ranks.
         rows = query_rows(
-            response, len(keys), state.hint is not None and state.read_remote
+            response, len(keys), state.read_remote and bool(state.hint_id)
         )
         for key, ((status, tier), proof) in zip(keys, rows, strict=True):
             if key in deferred or self._clock() >= deadline:
@@ -445,7 +438,6 @@ class DirectGuardManager(OffloadingManager):
 
     def _drain(self):
         for reply in self._client.drain():
-            self._controls.discard(reply.id)
             if reply.id == self._poll_id:
                 self._poll_id = None
             query = self._queries.pop(reply.id, None)
@@ -458,13 +450,13 @@ class DirectGuardManager(OffloadingManager):
             self._initial_inventory = False
 
     def _control(self, *args, **kwargs):
-        self._controls.add(self._client.request(*args, **kwargs))
+        self._queries[self._client.request(*args, **kwargs)] = None
 
     def _submit_request(self, rid, state):
         native = state.hint_id or rid
-        if state.hint_pending:
-            self._control("hint", native, hint=state.hint)
-            state.hint_pending = False
+        if state.pending_hint is not None:
+            self._control("hint", native, hint=state.pending_hint)
+            state.pending_hint = None
         if state.queued:
             keys = tuple(islice(state.queued, self._query_batch_keys))
             deadline = self._clock() + self._status_ttl
@@ -502,7 +494,7 @@ class DirectGuardManager(OffloadingManager):
             if self._poll_id is None:
                 self._poll_id = self._client.request("poll")
                 if self._initial_inventory or self._post_store_poll:
-                    self._controls.add(self._poll_id)
+                    self._queries[self._poll_id] = None
                     self._post_store_poll = False
         except BufferError:
             pass  # Retry unsent work after the transport drains.
@@ -516,10 +508,11 @@ class DirectGuardManager(OffloadingManager):
     def has_pending_work(self):
         if self._closed:
             return False
-        if self._finishes or self._post_store_poll or self._queries or self._controls:
+        if self._finishes or self._post_store_poll or self._queries:
             return True
         return any(
-            s.queued or s.touched or s.hint_pending for s in self._requests.values()
+            s.queued or s.touched or s.pending_hint is not None
+            for s in self._requests.values()
         )
 
     def shutdown(self):
@@ -528,6 +521,5 @@ class DirectGuardManager(OffloadingManager):
             self._client.close()
             self._requests.clear()
             self._queries.clear()
-            self._controls.clear()
             self._finishes.clear()
             self._events.clear()
