@@ -69,6 +69,7 @@ pytestmark = pytest.mark.skipif(
 def actor():
     actor = DirectIOActor(_config(), SimpleNamespace(labels=("p0",)))
     actor.client = Mock()
+    actor.client._core = actor.client
     actor.client.poll_completed.return_value = []
     return actor
 
@@ -102,11 +103,17 @@ def test_worker_probe_shares_poll_with_transfers(actor, hint, monkeypatch):
             _worker_query(actor, keys).statuses
             == [["HIT", "LOCAL_G2"]] + [["FETCHING", "REMOTE_G2"]] * 3
         )
-    remote_call = call(
-        [b"peer", b"absent"], request_id="req", expected_layout=["p0"], confirm=True
-    )
-    assert actor.client.probe.call_args_list.count(remote_call) == 1
     proof = _proof(0)
+    batch = [b"peer", b"absent"]
+    proofs = actor.client.probe.call_args.kwargs.get("proofs")
+    if proofs is None:
+        remote_call = call(
+            batch, request_id="req", expected_layout=["p0"], confirm=True
+        )
+    else:
+        remote_call = call(batch, "req", ["p0"], proofs=proofs)
+        proofs[b"peer"] = proof
+    assert actor.client.probe.call_args_list == [remote_call]
     result = SimpleNamespace(success=True, confirmation=proof)
     store = SimpleNamespace(failed=False, pending_keys={b"other"})
     actor.operation_jobs[12] = store, {b"other"}
@@ -141,7 +148,9 @@ def test_worker_probe_shares_poll_with_transfers(actor, hint, monkeypatch):
 
 def test_worker_probe_batch_limit_and_local_compatibility(actor, hint, monkeypatch):
     import kvcr.types as kt
+    from kvcr.hints import readiness
 
+    monkeypatch.delattr(readiness, "probe_blocks", raising=False)
     monkeypatch.setattr(kt, "OpEntryResult", object)
     actor._dispatch(metadata.Request(0, "hint", "req", hint=hint), Response(0))
     actor.client.query.return_value = [(kt.QueryStatus.MISS, None)]
@@ -220,7 +229,7 @@ def launcher():
 
 @pytest.mark.parametrize("width", [1, 2, 3, 4, 8, 255, 256])
 def test_owner_matches_native_sharding(monkeypatch, width):
-    from kvcr import shard_for_hash
+    from kvcr.hints.partition import shard_for_hash
 
     monkeypatch.setattr(placement, "INSTANCE_MODE", True)
     for raw in [b"\xff", bytes(range(8)), bytes(range(32)), b"\xff" * 32]:

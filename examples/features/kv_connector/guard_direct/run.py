@@ -134,7 +134,7 @@ def endpoint():
         return None
     # Only the supervisor imports KVCR here. Worker imports remain lazy so
     # each rank can bind its NIC before NIXL is loaded.
-    from kvcr import InstanceEndpoint
+    from kvcr.runtime.instance import InstanceEndpoint
 
     binding = InstanceEndpoint(
         os.environ["DIRECT_INSTANCE_HOST"],
@@ -270,6 +270,8 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
     else:
         print("DIRECT_NUMA default", flush=True)
     env = {**env, "CUDA_VISIBLE_DEVICES": ""}
+    if binding:
+        env["KVCR_GUARD_RANK_PORTS"] = "1"
     if external:
         # The supervisor owns the actual server PID. Hold this lock through
         # exec so a stale socket or digest file cannot confer readiness.

@@ -89,6 +89,7 @@ class DirectIOActor(threading.Thread):
             raise RuntimeError("Direct Guard requires single-rail UCX transport")
 
         import kvcr
+        from kvcr import api
         from kvcr import config as kc
         from kvcr.runtime import control_channels
         from kvcr.types import CacheTier, RegionDescriptor
@@ -98,14 +99,16 @@ class DirectIOActor(threading.Thread):
         ports = extra["control_ports"]
         host = extra.get("control_advertise_host", "127.0.0.1")
         if "direct_private_base" in extra:
-            instance = kvcr.InstanceEndpoint(
+            from kvcr.runtime.instance import InstanceEndpoint, ShardChannel
+
+            instance = InstanceEndpoint(
                 host,
                 ports[0],
                 extra["direct_private_base"],
                 self.layout.tp_size,
                 rank_local=extra.get("direct_rank_local", False),
             )
-            self.control = kvcr.ShardChannel(instance, rank)
+            self.control = ShardChannel(instance, rank)
         else:
             self.control = kvcr.ZmqPeerControlChannel(host, ports[rank], host)
 
@@ -122,6 +125,8 @@ class DirectIOActor(threading.Thread):
                 dict(keys=keys, removed=False, tier="LOCAL_G2", recovered=True)
             )
 
+        # The earlier Guard draft put the recovery callback on KVCRBindings.
+        bindings_cls = getattr(api, "GuardBindings", api.KVCRBindings)
         return kvcr.KVCR(
             kc.KVCRConfig(
                 self.agent,
@@ -131,7 +136,7 @@ class DirectIOActor(threading.Thread):
                 nixl_listen_port=0,
                 startup_timeout_seconds=900,
             ),
-            kvcr.KVCRBindings(
+            bindings_cls(
                 framework_control=self.control,
                 key_adapter=Keys(),
                 inventory_sink=inventory,
@@ -153,15 +158,18 @@ class DirectIOActor(threading.Thread):
         )
 
     def _query(self, request, keys, reply):
+        from kvcr.hints import readiness
         from kvcr.types import QueryStatus
 
         # A prefetch can import a key with a different set of pieces.
         rows = self._probe_rows.get(request)
-        statuses = self.client.query(
-            keys,
-            request if rows is not None else None,
-            expected_layout=list(self.layout.labels),
-        )
+        scope = request if rows is not None else None
+        layout = list(self.layout.labels)
+        if hasattr(readiness, "query_blocks"):
+            statuses = readiness.query_blocks(self.client, keys, scope, layout)
+        else:
+            # Older Direct builds carry layout checks on the client itself.
+            statuses = self.client.query(keys, scope, expected_layout=layout)
         # Share common wire rows within this reply. Replace whole rows
         # below so that duplicate keys and mixed batches remain independent.
         local, absent = ["HIT", "LOCAL_G2"], ["MISS", None]
@@ -213,6 +221,8 @@ class DirectIOActor(threading.Thread):
                         reply.statuses[i] = waiting
 
     def _submit_probes(self, request, rows, new):
+        from kvcr.hints import readiness
+
         # Never hold up ordered metadata replies behind a stalled peer.
         for start in range(0, len(new), 256):
             batch = new[start : start + 256]
@@ -223,17 +233,21 @@ class DirectIOActor(threading.Thread):
                 break
             deadline = time.monotonic() + 5.0
             try:
-                handle = self.client.probe(
-                    batch,
-                    request_id=request,
-                    expected_layout=list(self.layout.labels),
-                    confirm=True,
-                )
+                layout = list(self.layout.labels)
+                if hasattr(readiness, "probe_blocks"):
+                    handle, proofs = readiness.probe_blocks(
+                        self.client, batch, request, layout
+                    )
+                else:
+                    handle = self.client.probe(
+                        batch, request_id=request, expected_layout=layout, confirm=True
+                    )
+                    proofs = None
             except BufferError:
                 break
             if handle in self._probe_jobs or handle in self.operation_jobs:
                 raise RuntimeError("KVCR reused a live operation handle")
-            self._probe_jobs[handle] = request, set(batch)
+            self._probe_jobs[handle] = request, set(batch), proofs
             for key in batch:
                 rows[key] = handle, deadline, None
 
@@ -253,15 +267,16 @@ class DirectIOActor(threading.Thread):
         if message.kind == "query":
             self._query(request, keys, response)
         elif message.kind == "hint":
+            from kvcr.hints import readiness
             from kvcr.hints.dispatcher import decode_hint_envelope
             from kvcr.types import OpEntryResult
 
             hint = decode_hint_envelope(msgspec.msgpack.encode(message.hint))
             self.client.submit_hint(hint, request)
-            if (
-                hasattr(OpEntryResult, "confirmation")
-                and len(self._probe_rows) < self.MAX_PROBES
-            ):
+            can_probe = hasattr(readiness, "probe_blocks") or hasattr(
+                OpEntryResult, "confirmation"
+            )
+            if can_probe and len(self._probe_rows) < self.MAX_PROBES:
                 self._probe_rows[request] = {}
         elif message.kind in ("touch", "finish"):
             try:
@@ -393,7 +408,7 @@ class DirectIOActor(threading.Thread):
     def _poll(self):
         for handle, entries in self.client.poll_completed():
             if handle in self._probe_jobs:
-                scope, pending = self._probe_jobs[handle]
+                scope, pending, proofs = self._probe_jobs[handle]
                 rows = self._probe_rows.get(scope, {})
                 now = time.monotonic()
                 for key, result in entries.items():
@@ -401,7 +416,7 @@ class DirectIOActor(threading.Thread):
                     row = rows.get(key)
                     if row is None or row[0] != handle:
                         continue  # The request finished or was replaced.
-                    proof = result.confirmation
+                    proof = result.confirmation if proofs is None else proofs.get(key)
                     expected = "FETCHABLE" if result.success else "MISS"
                     if now >= row[1] or not proof or proof.get("status") != expected:
                         rows[key] = None, float("inf"), None

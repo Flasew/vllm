@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Direct Guard for vLLM
 
-One KVCR service exposes one control address. Each tensor-parallel worker
+Each serving replica advertises one KVCR control address to the router. Each tensor-parallel worker
 leases a Guard shard and registers its local GPU pages with NIXL. Choose
 one layout for every replica in a pool. There is no CPU primary.
 
@@ -18,13 +18,13 @@ only on hosts using Direct Guard. The connector is derived from the
 
 ## Installation
 
-Use KVCR with single-endpoint Guard, recovered inventory and the hint
-routing helpers. Local reads require `query(..., expected_layout=...)` to
-check the pieces of each packed block, including blocks imported by
-prefetch. Remote demand reads additionally require
-`probe(..., confirm=True)` on paired KVCR builds. If the worker lacks
-confirmation support, it can still use local hits and background prefetch.
-A router hint alone can never authorize a remote load.
+Use the [matching KVCR branch](https://github.com/Flasew/kvcr/tree/guard-direct/single-endpoint).
+The worker checks each local block's complete layout before using it,
+including after prefetch. For remote reads it asks the peer to confirm
+the required pieces before skipping prefill. The adapter uses KVCR's
+readiness helpers for these checks and accepts the earlier draft's
+client methods during an upgrade. A router hint alone cannot authorize
+a remote load.
 
 The manager forwards request hints once. KVCR interprets the actions,
 routes them to the appropriate ranks and checks the lifetime of remote
@@ -154,10 +154,14 @@ The smoke test uses a 4 GiB host budget and checks for zero CPU primary
 bytes. Require `DIRECT_BYTES_VERIFIED` per GPU, missing-owner failure on
 every rank and a final `DIRECT_SMOKE_PASS`. Use the instance IP to serve
 matching remote peers.
-Loopback is sufficient for the local smoke test. One public control
-port defaults to 17771. Reserve a non-overlapping loopback range of TP
-ports for each instance sharing a network namespace. The service
-reserves the whole range before accepting any public traffic.
+Loopback is sufficient for a local smoke test. With the matching KVCR
+branch, peers need one TCP port per rank starting at `DIRECT_INSTANCE_PORT`.
+At TP4 the default range is 17771–17774. Advertise only 17771. The launcher
+enables rank ports for the service when `DIRECT_INSTANCE_HOST` is set.
+Keep the range separate from other replicas in the same network namespace.
+`DIRECT_PRIVATE_BASE` is retained for compatibility with earlier launchers.
+Upgrade both replicas together. The earlier single-port proxy uses a
+different peer protocol.
 
 ### Two-host sharded transfer check
 
@@ -237,8 +241,8 @@ sequenceDiagram
 Run the two peers with matching TP width, model revision, packed cache
 layout, hash function and hash seed. Set `PYTHONHASHSEED` consistently before
 starting Python. Use the source instance's advertised control address and
-the unsigned 64-bit hashes from its KV events. The source port is shared by
-all owners. Never use a rank's private port.
+the unsigned 64-bit hashes from its KV events. Send the base port in the hint.
+KVCR computes the rank's port for peer traffic.
 
 | Action | Send to | Effect |
 | --- | --- | --- |
@@ -302,8 +306,8 @@ The default asynchronous path reports failed loads for recomputation.
 If a previously confirmed hit expires before allocation, all ranks skip
 the copy. An expedited synchronous load must instead stop before compute,
 since that step already depends on the pages. A remote hit never establishes a
-local Guard residency. The legacy per-rank port layout remains local-only
-for request hints.
+local Guard residency. Without `DIRECT_INSTANCE_HOST`, workers only use
+local hits for request hints.
 
 ## Worker recovery
 
