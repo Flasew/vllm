@@ -158,18 +158,13 @@ class DirectIOActor(threading.Thread):
         )
 
     def _query(self, request, keys, reply):
-        from kvcr.hints import readiness
         from kvcr.types import QueryStatus
 
-        # A prefetch can import a key with a different set of pieces.
         rows = self._probe_rows.get(request)
         scope = request if rows is not None else None
-        layout = list(self.layout.labels)
-        if hasattr(readiness, "query_blocks"):
-            statuses = readiness.query_blocks(self.client, keys, scope, layout)
-        else:
-            # Older Direct builds carry layout checks on the client itself.
-            statuses = self.client.query(keys, scope, expected_layout=layout)
+        statuses = self.client.query(
+            keys, scope, expected_layout=list(self.layout.labels)
+        )
         # Share common wire rows within this reply. Replace whole rows
         # below so that duplicate keys and mixed batches remain independent.
         local, absent = ["HIT", "LOCAL_G2"], ["MISS", None]
@@ -267,12 +262,15 @@ class DirectIOActor(threading.Thread):
         if message.kind == "query":
             self._query(request, keys, response)
         elif message.kind == "hint":
-            from kvcr.hints import readiness
             from kvcr.hints.dispatcher import decode_hint_envelope
             from kvcr.types import OpEntryResult
 
             hint = decode_hint_envelope(msgspec.msgpack.encode(message.hint))
             self.client.submit_hint(hint, request)
+            try:
+                from kvcr.hints import readiness
+            except ImportError:
+                readiness = None
             can_probe = hasattr(readiness, "probe_blocks") or hasattr(
                 OpEntryResult, "confirmation"
             )

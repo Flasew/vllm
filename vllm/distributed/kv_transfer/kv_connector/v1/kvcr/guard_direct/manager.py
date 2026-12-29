@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import msgspec
-
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -153,10 +152,13 @@ class DirectGuardManager(OffloadingManager):
             )
             self._requests[rid] = state
         if not state.hint_id and req_context.kv_hints is not None:
-            from kvcr.hints.readiness import RequestReadiness
-
             hint = msgspec.to_builtins(req_context.kv_hints)
-            state.readiness = RequestReadiness.from_hint(hint, self._max_keys)
+            try:
+                from kvcr.hints.readiness import RequestReadiness
+            except ImportError:
+                pass  # No peer confirmation. Keep forwarding independent hints.
+            else:
+                state.readiness = RequestReadiness.from_hint(hint, self._max_keys)
             if state.readiness is not None:
                 block = validate_page_span(self.config, required=True)
                 state.positions = BlockPositions(block, self._max_keys)

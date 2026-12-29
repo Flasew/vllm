@@ -134,7 +134,8 @@ def _merge_shards(row, hinted):
     else:
         return _MISS, None
     if hinted and status[0] in ("MISS", "FETCHABLE"):
-        return status, [p if s == status else None for s, p in row]
+        parts = [p if s == status else None for s, p in row]
+        return status, parts if any(p is not None for p in parts) else None
     return status, None
 
 
@@ -264,12 +265,12 @@ class RankQuorum:
             rows = (next(streams[i]) for i in order)
         else:
             rows = (_merge_shards(row, hinted) for row in zip(*streams, strict=True))
-        if hinted:
-            from kvcr.hints.readiness import merge_evidence
 
         for status, proof in rows:
             if hinted:
                 if proof is not None:
+                    from kvcr.hints.readiness import merge_evidence
+
                     parts = [proof] if self.single else proof
                     proof = merge_evidence(status[0], parts, sharded=not self.single)
                 if status[0] == "FETCHABLE" and proof is None:
