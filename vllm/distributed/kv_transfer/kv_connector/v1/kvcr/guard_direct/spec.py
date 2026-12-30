@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadingSpec
 
 from .layout import validate_page_span
-from .placement import GIB, INSTANCE_MODE, MAX_HOST_GIB, from_config
+from .placement import GIB, INSTANCE_MODE, MAX_HOST_GIB, from_config, rank_ports
 
 
 @dataclass
@@ -28,7 +28,7 @@ class KVCRDirectGuardSpec(OffloadingSpec):
         if any(getattr(parallel, axis) != 1 for axis in axes):
             raise ValueError("Direct requires DP1/PP1/PCP1/DCP1")
         ports = extra.get("control_ports", ())
-        if ("direct_private_base" in extra) != INSTANCE_MODE or len(ports) != (
+        if rank_ports(extra) is not INSTANCE_MODE or len(ports) != (
             1 if INSTANCE_MODE else tp
         ):
             raise ValueError("Direct requires matching control topology")

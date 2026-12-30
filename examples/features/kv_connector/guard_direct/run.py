@@ -116,32 +116,29 @@ def block_tokens():
 
 
 def endpoint():
-    sharded = rank_local()
+    rank_local()  # Validate the connector layout before starting Guard.
     if "DIRECT_INSTANCE_HOST" not in os.environ:
-        if "DIRECT_INSTANCE_PORT" in os.environ or "DIRECT_PRIVATE_BASE" in os.environ:
+        if "DIRECT_INSTANCE_PORT" in os.environ:
             raise ValueError("Set DIRECT_INSTANCE_HOST to use one control endpoint")
         return None
     # Only the supervisor imports KVCR here. Worker imports remain lazy so
     # each rank can bind its NIC before NIXL is loaded.
-    from kvcr.runtime.control_channels import InstanceEndpoint
+    from kvcr import ZmqPeerControlChannel
 
-    binding = InstanceEndpoint(
-        os.environ["DIRECT_INSTANCE_HOST"],
-        int(os.environ.get("DIRECT_INSTANCE_PORT", "17771")),
-        int(os.environ.get("DIRECT_PRIVATE_BASE", "27771")),
-        launched_size(),
-        rank_local=sharded,
-    )
-    return binding.host, binding.port, binding.private_base
+    host = os.environ["DIRECT_INSTANCE_HOST"]
+    port = int(os.environ.get("DIRECT_INSTANCE_PORT", "17771"))
+    return ZmqPeerControlChannel(
+        host, port, host, rank=0, world_size=launched_size()
+    ).control_bind_address()
 
 
 def config_for(sock, digest, budget):
     binding = endpoint()
     sharded = rank_local()
     if binding:
-        host, port, base = binding
+        host, port = binding
         control = dict(
-            control_ports=[port], control_advertise_host=host, direct_private_base=base
+            control_ports=[port], control_advertise_host=host, direct_rank_ports=True
         )
     else:
         control = dict(
@@ -239,17 +236,14 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
     ]
     binding = endpoint()
     if binding:
-        host, port, base = binding
+        host, port = binding
         command += [
+            "--rank-ports",
             "--instance-host",
             host,
             "--instance-port",
             str(port),
-            "--private-base",
-            str(base),
         ]
-        if rank_local():
-            command.append("--rank-local")
     numa = ["numactl", "--interleave=all"]
     if shutil.which(numa[0]) and subprocess.run([*numa, "true"]).returncode == 0:
         command = numa + command
@@ -257,8 +251,6 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
     else:
         print("DIRECT_NUMA default", flush=True)
     env = {**env, "CUDA_VISIBLE_DEVICES": ""}
-    if binding:
-        env["KVCR_GUARD_RANK_PORTS"] = "1"
     if external:
         # The supervisor owns the actual server PID. Hold this lock through
         # exec so a stale socket or digest file cannot confer readiness.

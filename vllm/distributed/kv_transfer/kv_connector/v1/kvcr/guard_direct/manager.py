@@ -285,6 +285,11 @@ class DirectGuardManager(OffloadingManager):
 
     def _drain(self):
         for reply in self._client.drain():
+            if self._initial_inventory and not self._client.inventory_complete:
+                # Even requests queued during startup must query the workers.
+                self._inventory_gate = False
+                for state in self._requests.values():
+                    state.gate_misses = False
             if reply.id == self._poll_id:
                 self._poll_id = None
             query = self._queries.pop(reply.id, None)

@@ -17,6 +17,7 @@ import zmq
 
 from vllm.v1.kv_offload.base import OffloadingWorker
 
+from . import placement
 from .jobs import GPUHazards, IOJob
 from .layout import GPUVisibility, PackedLayout
 from .metadata import (
@@ -62,6 +63,28 @@ def encode_rows(rows):
 
 class Keys:
     encode_to_router = staticmethod(router_hash)
+
+
+def _recovery_policy():
+    # Import only after binding this worker's NIC. Guard replays admissions
+    # synchronously during construction, before normal inventory events.
+    from kvcr.policy import LRUPolicy
+    from kvcr.types import CacheTier
+
+    class RecoveryLRU(LRUPolicy):
+        def __init__(self):
+            self.recovered = []
+
+        def on_ingest(self, meta, source):
+            if self.recovered is not None and source is CacheTier.LOCAL_G2:
+                try:
+                    self.recovered.append(meta.block_key)
+                except Exception:
+                    # KVCR logs policy errors and continues with the pool.
+                    self.recovered = None
+                    raise
+
+    return RecoveryLRU()
 
 
 class DirectIOActor(threading.Thread):
@@ -113,7 +136,6 @@ class DirectIOActor(threading.Thread):
             raise RuntimeError("Direct Guard requires single-rail UCX transport")
 
         import kvcr
-        from kvcr import api
         from kvcr import config as kc
         from kvcr.runtime import control_channels
         from kvcr.types import CacheTier, RegionDescriptor
@@ -122,17 +144,10 @@ class DirectIOActor(threading.Thread):
         control_channels._TIMEOUT_SECONDS = 1200
         ports = extra["control_ports"]
         host = extra.get("control_advertise_host", "127.0.0.1")
-        if "direct_private_base" in extra:
-            from kvcr.runtime.control_channels import InstanceEndpoint, ShardChannel
-
-            instance = InstanceEndpoint(
-                host,
-                ports[0],
-                extra["direct_private_base"],
-                self.layout.tp_size,
-                rank_local=extra.get("direct_rank_local", False),
+        if placement.rank_ports(extra):
+            self.control = kvcr.ZmqPeerControlChannel(
+                host, ports[0], host, rank=rank, world_size=self.layout.tp_size
             )
-            self.control = ShardChannel(instance, rank)
         else:
             self.control = kvcr.ZmqPeerControlChannel(host, ports[rank], host)
 
@@ -143,13 +158,8 @@ class DirectIOActor(threading.Thread):
                 dict(keys=list(event.keys), removed=event.removed, tier=event.tier.name)
             )
 
-        def recovered(keys):
-            # Seed the restarted scheduler before any subsequent publications.
-            self.inventory.append(
-                dict(keys=keys, removed=False, tier="LOCAL_G2", recovered=True)
-            )
-
-        return kvcr.KVCR(
+        policy = _recovery_policy() if extra.get("direct_persistent") else None
+        client = kvcr.KVCR(
             kc.KVCRConfig(
                 self.agent,
                 self.layout.pool_layouts,
@@ -158,13 +168,11 @@ class DirectIOActor(threading.Thread):
                 nixl_listen_port=0,
                 startup_timeout_seconds=900,
             ),
-            api.GuardBindings(
+            kvcr.KVCRBindings(
                 framework_control=self.control,
                 key_adapter=Keys(),
                 inventory_sink=inventory,
-                recovered_local_keys=recovered
-                if extra.get("direct_persistent")
-                else None,
+                policy=policy,
                 on_resilience_event=self.hazards.observe,
                 schedule_poll=self.wakeup.set,
             ),
@@ -178,6 +186,13 @@ class DirectIOActor(threading.Thread):
                 extra["guard_socket_path"], rank, extra["compatibility_digest"]
             ),
         )
+        if policy is not None:
+            keys, policy.recovered = policy.recovered, None
+            if keys is None or keys:
+                self.inventory.insert(
+                    0, dict(keys=keys, removed=False, tier="LOCAL_G2", recovered=True)
+                )
+        return client
 
     def _query(self, request, keys, reply):
         statuses = self.client.query(keys, None)

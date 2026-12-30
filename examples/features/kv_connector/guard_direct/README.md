@@ -14,7 +14,7 @@ shard of the host cache.
 ## Install
 
 Use a dedicated vLLM 0.35.0 build environment and a KVCR checkout with
-[replica routing](https://github.com/ai-dynamo/kvcr/pull/291).
+[replica broadcast](https://github.com/ai-dynamo/kvcr/pull/291).
 Use matching installations on each host. From the vLLM repository root run
 
 ```bash
@@ -48,7 +48,9 @@ export VLLM_KV_CACHE_LAYOUT=BLHNC
 example=examples/features/kv_connector/guard_direct
 ```
 
-Choose **one** of the following settings before testing or serving.
+Choose **one** placement mode below and use it on every peer. The connector
+decides which ranks store each page. KVCR routes messages by rank and cannot
+detect a placement mismatch between peers.
 
 - **Replicated MLA** requires byte-identical packed pages on every rank.
   One rank stores each 64-token page and fans it out to the other GPUs
@@ -71,8 +73,7 @@ Loopback works for a local check. For multiple hosts, set
 `DIRECT_INSTANCE_HOST` to each host's reachable IPv4 address and use the
 same `PYTHONHASHSEED` before starting Python. Advertise only the base
 port (`DIRECT_INSTANCE_PORT`, default 17771). Allow peer traffic on
-base through base + TP − 1. Reserve a separate nonoverlapping range for
-`DIRECT_PRIVATE_BASE` (default 27771). Omitting the host selects isolated
+base through base + TP − 1. Omitting the host selects isolated
 replicated mode with one loopback port per rank and first-byte ownership.
 In this isolated mode the connector ignores router hints. At TP1 there is
 no peer redistribution.
@@ -110,8 +111,11 @@ fanout. Loads still depend on completion across all required ranks.
 
 ## Router hints and residency
 
-The scheduler forwards a request's `kv_hints` envelope to the workers
-once, before lookup. KVCR routes the actions to the relevant owners.
+The scheduler forwards a request's `kv_hints` to all workers before lookup.
+Only rank 0 receives rejected actions for reporting. Standalone hints
+arrive at rank 0's advertised address and KVCR forwards valid actions to
+the other ranks, including during Guard takeover. Each rank checks its own
+cache. Use the base port for peers. KVCR applies the rank offset once.
 The frontend must pass the envelope through to vLLM. The standard OpenAI
 completion endpoint does not expose this argument.
 
@@ -120,8 +124,9 @@ control address with the destination's advertised `destination_control_endpoint`
 and the `block_hashes` from KV events. KVCR copies pages into the
 destination's Guard shards. The scheduler requires a local hit from
 every TP owner of a block.
-After idle, the first batch checks the workers directly because new prefetched
-pages may be missing from the scheduler's last inventory.
+For each new request with remote hints enabled, the first batch checks
+the workers directly because the scheduler may not yet know about
+prefetched pages.
 Delivery checks the requested pieces. A failed asynchronous load triggers
 recomputation.
 
@@ -170,8 +175,16 @@ python "$example/run.py" --guard-service -- "${vllm_command[@]}"
 python "$example/run.py" -- "${vllm_command[@]}"
 ```
 
-Restart just the worker command after worker loss. The scheduler waits
-for committed inventory from all owners. In-flight requests are lost.
+Restart just the worker command after worker loss. During startup the connector
+uses KVCR's LRU admission hook to collect the blocks restored to local DRAM.
+The scheduler combines the keys from every worker before applying live stores
+or evictions. It skips lookups for absent keys only when it has a complete
+inventory. Recovered blocks do not generate duplicate router store events.
+If collection fails, the scheduler queries workers directly and forwards
+evictions conservatively. The router may see repeated removals or miss
+some available blocks until a successful restart.
+
+In-flight requests are lost.
 Service loss requires a cold restart. Start with empty pools when changing
 the model, layout or code. The launcher hashes the installed service,
 connector and launcher sources to reject incompatible restarts.

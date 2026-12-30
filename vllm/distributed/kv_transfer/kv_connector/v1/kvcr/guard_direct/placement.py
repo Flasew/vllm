@@ -16,6 +16,11 @@ DIRECT_TRANSPORT = dict(
 )
 
 
+def rank_ports(extra):
+    # Older single-endpoint launchers used a reserved port range as a mode flag.
+    return extra.get("direct_rank_ports", "direct_private_base" in extra)
+
+
 def size(value):
     if type(value) is str and value.isascii() and value.isdecimal():
         value = int(value)

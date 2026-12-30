@@ -5,6 +5,7 @@
 
 import importlib.util
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -107,7 +108,6 @@ def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher
     monkeypatch.delenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", raising=False)
     monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
     monkeypatch.setenv("DIRECT_INSTANCE_PORT", "17771")
-    monkeypatch.setenv("DIRECT_PRIVATE_BASE", "27771")
     monkeypatch.setenv("DIRECT_MLA_SINGLE", "1")
     monkeypatch.setenv("DIRECT_RANK_LOCAL", "0")
     monkeypatch.setenv("DIRECT_TP_SIZE", "3")
@@ -142,8 +142,8 @@ def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher
     )
     assert not spec.KVCRDirectGuardSpec(one).replicated_layout
     monkeypatch.setenv("DIRECT_TP_SIZE", "3")
-    monkeypatch.setenv("DIRECT_INSTANCE_PORT", "27773")
-    with pytest.raises(ValueError, match="overlapping"):
+    monkeypatch.setenv("DIRECT_INSTANCE_PORT", "65535")
+    with pytest.raises(ValueError):
         launcher.endpoint()
 
 
@@ -215,7 +215,7 @@ def _config(*, single=True, sizes=(128,), rank_local=False, block=64, width=4):
             "direct_mla_single": single,
             "direct_rank_local": rank_local,
             "router_hint_block_size": block,
-            **({"direct_private_base": 5000} if single or rank_local else {}),
+            **({"direct_rank_ports": True} if single or rank_local else {}),
         },
         engine_id="test",
         model=OffloadingModelConfig("test", "fp8_ds_mla" if single else "float16"),
@@ -284,6 +284,10 @@ def test_hint_requires_scoped_control_message(quorum, clients, hint):
         quorum.request("hint", "r")
     for client in clients:
         assert not client.outbox
+    mixed = dict(hint, actions=[None, *hint["actions"]])
+    quorum.request("hint", "r", hint=mixed)
+    assert _sent(clients[0])[0].hint == mixed
+    assert all(_sent(c)[0].hint == hint for c in clients[1:])
 
 
 class _ArrivalRequest(ReqContext):
@@ -550,6 +554,65 @@ def test_replica_quorum_and_withdrawal(clients):
             expected = LOCAL if complete else MISS
             assert merged.statuses == [expected]
             assert merged.events == ([event] if published else [])
+
+
+def test_recovery_precedes_live_inventory_from_earlier_ranks(clients):
+    cfg = replace(_config(single=False), enable_kv_cache_events=True)
+    cfg.extra_config.update(direct_persistent=True, metadata_inventory_gate=True)
+    manager = DirectGuardManager(cfg)
+    try:
+        manager.on_schedule_end(None)
+        added, removed, unchanged = KEYS[:3]
+        for rank, c in enumerate(clients):
+            keys = [removed, unchanged] if rank == 0 else list(KEYS[:3])
+            events = [dict(recovered=True, tier="LOCAL_G2", removed=False, keys=keys)]
+            if rank == 0:
+                events.extend(
+                    [
+                        dict(tier="LOCAL_G2", removed=False, keys=[added]),
+                        dict(tier="LOCAL_G2", removed=True, keys=[removed]),
+                    ]
+                )
+            c.drain.return_value = [Response(0, events=events)]
+        manager._drain()
+        assert manager._local_ready == {added, unchanged}
+        assert [(e.keys, e.removed) for e in manager.take_events()] == [
+            ([added], False),
+            ([removed], True),
+        ]
+    finally:
+        manager.shutdown()
+
+
+def test_incomplete_recovery_queries_workers_and_honors_eviction(clients):
+    cfg = _config(single=False)
+    cfg.extra_config.update(direct_persistent=True, metadata_inventory_gate=True)
+    manager = DirectGuardManager(cfg)
+    ctx = ReqContext("restart")
+    try:
+        key = KEYS[0]
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        for rank, c in enumerate(clients):
+            keys = None if rank == 2 else [key]
+            event = dict(recovered=True, tier="LOCAL_G2", removed=False, keys=keys)
+            c.drain.side_effect = [[Response(0, events=[event])], []]
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+        for c in clients:
+            c.drain.side_effect = [[], [Response(1), Response(2, statuses=[LOCAL])]]
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, ctx) == LookupResult.HIT
+        evicted = dict(tier="LOCAL_G2", removed=True, keys=[key])
+        for rank, c in enumerate(clients):
+            c.drain.side_effect = [
+                [],
+                [Response(3, events=[evicted] if rank == 2 else [])],
+            ]
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+    finally:
+        manager.shutdown()
 
 
 def test_layout_rejects_wrong_address(monkeypatch):
@@ -918,7 +981,7 @@ def test_live_gpu_registrations_reject_cache_release():
 
 def test_isolated_lookups_ignore_router_hints(clients):
     cfg = _config()
-    del cfg.extra_config["direct_private_base"]
+    del cfg.extra_config["direct_rank_ports"]
     manager = DirectGuardManager(cfg)
     ctx = ReqContext("r", kv_hints=KvHintsEnvelope("0.1", "m", []))
     manager.on_new_request(ctx)

@@ -13,6 +13,7 @@ import time
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.placement import (
     launched_size,
     owner,
+    rank_ports,
 )
 
 
@@ -82,7 +83,7 @@ def exercise(rank, barrier, transfer, after_store=None):
         raise ValueError("Wrong connector")
     (page_bytes,) = block_sizes()
     extra = cfg.kv_connector_extra_config
-    instance = "direct_private_base" in extra
+    instance = rank_ports(extra)
     single = extra.get("direct_mla_single", False)
     sharded = extra.get("direct_rank_local", False)
     tokens = extra["router_hint_block_size"]

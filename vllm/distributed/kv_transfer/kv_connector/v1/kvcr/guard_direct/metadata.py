@@ -11,7 +11,7 @@ from typing import Any, Literal
 import msgspec
 import zmq
 
-from .placement import owner, size
+from .placement import owner, rank_ports, size
 
 
 class MessageID(msgspec.Struct):
@@ -103,9 +103,7 @@ class RankQuorum:
         extra = config.extra_config
         self.single = extra.get("direct_mla_single", False)
         self.rank_local = extra.get("direct_rank_local", False)
-        self.remote = "direct_private_base" in extra and (
-            self.single or self.rank_local
-        )
+        self.remote = rank_ports(extra) and (self.single or self.rank_local)
         if self.rank_local and (self.single or not self.remote):
             raise ValueError("Sharded KV requires a rank-local Guard endpoint")
         width = size(config.parallel.world_size)
@@ -119,6 +117,7 @@ class RankQuorum:
         self.sequence = 0
         self.owners = {}
         self.full_mask = (1 << width) - 1
+        self.inventory_complete = True
 
     def _valid_key(self, key):
         return isinstance(key, bytes) and len(key) > 4 and key[-4:] in self.groups
@@ -136,15 +135,19 @@ class RankQuorum:
         if not all(map(self._valid_key, keys)):
             raise ValueError("Unexpected Guard metadata key")
         if kind == "hint":
-            from kvcr.hints.dispatcher import request_hints
+            from kvcr.hints.dispatcher import filter_hint_actions
 
             if not self.remote or not request_id or keys:
                 raise ValueError("Expected a request-scoped Guard hint")
-            parts = request_hints(hint, len(clients))
-            frames = [
-                msgspec.msgpack.encode(Request(seq, kind, request_id, hint=h))
-                for h in parts
-            ]
+            # Only rank zero reports rejected actions. Encode valid advice once.
+            valid = filter_hint_actions(hint)
+            first = msgspec.msgpack.encode(Request(seq, kind, request_id, hint=hint))
+            frames = [first] * len(clients)
+            if valid is not hint:
+                rest = msgspec.msgpack.encode(
+                    Request(seq, kind, request_id, hint=valid)
+                )
+                frames[1:] = [rest] * (len(clients) - 1)
         elif self.single and (keys or kind in ("query", "touch")):
             # Send one message per rank to preserve ordering, including empty owners.
             shards = [[] for _ in clients]
@@ -198,7 +201,10 @@ class RankQuorum:
                     self.owners[key] = new
                 else:
                     self.owners.pop(key, None)
-                if (old == self.full_mask) != (new == self.full_mask):
+                # A hit confirmed by query can lack a bit after failed recovery.
+                if (removed and not self.inventory_complete) or (
+                    (old == self.full_mask) != (new == self.full_mask)
+                ):
                     changes.append(key)
             if changes:
                 yield {**event, "keys": changes}
@@ -214,6 +220,16 @@ class RankQuorum:
             for rank, r in enumerate(replies)
         ]
         result = Response(replies[0].id)
+        if result.id == 0:
+            # Build the full pre-restart picture before a live store or
+            # eviction on an earlier rank can change a block's quorum.
+            for rank, r in enumerate(replies):
+                if r.events and r.events[0].get("recovered"):
+                    snapshot = r.events.pop(0)
+                    if snapshot["keys"] is None:
+                        self.inventory_complete = False
+                    else:
+                        result.events.extend(self._events(rank, [snapshot]))
         for rank, r in enumerate(replies):
             result.events.extend(self._events(rank, r.events))
         if self.single:
