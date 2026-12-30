@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified to integrate the ddd43a5 NVFP4 decoder with vLLM v0.35.0.
 """Inference-only MiniMax M3 (text backbone) model.
 
 The MiniMax-M3-preview config selects a single set of branches:
@@ -12,7 +13,7 @@ The MiniMax-M3-preview config selects a single set of branches:
       "index" attention branch.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -144,6 +145,8 @@ from .specialized_decode import specialized_decode_config
 if TYPE_CHECKING:
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
 
+    from .nvfp4_decode.runtime.decode import DecodeStep as Nvfp4Step
+    from .nvfp4_decode.runtime.decode import SpecializedDecode as Nvfp4Decode
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
@@ -1119,6 +1122,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
+        low_batch: Callable[..., torch.Tensor] | None = None,
     ) -> torch.Tensor:
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         rotary_dim = self.rotary_emb.rotary_dim
@@ -1206,6 +1210,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 write_qkv=not q_is_fp8,
             )
 
+        # The NVFP4 executor reuses the standard QKV projection and cache insert.
+        if low_batch is not None:
+            return low_batch(
+                q, index_q, self.kv_cache, self.indexer.index_cache.kv_cache
+            )
         output = torch.empty((num_tokens, self.q_size), dtype=dtype, device=device)
         attn_output = self._run_attention(q, index_q, output)
         if self.use_sequence_parallel:
@@ -1555,7 +1564,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
-        decode_step: "DecodeStep | None" = None,
+        decode_step: "DecodeStep | Nvfp4Step | None" = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -1698,7 +1707,20 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         self.quant_config = quant_config
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the model state once the weights are loaded.
-        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        extra = vllm_config.additional_config
+        self._use_nvfp4_decode = (
+            isinstance(extra, dict)
+            and extra.get("decode_backend") == "latency_specialized_nvfp4"
+        )
+        self._nvfp4_decode: Nvfp4Decode | None = None
+        if self._use_nvfp4_decode:
+            from .nvfp4_decode import require_kernels, validate_config
+
+            require_kernels()
+            validate_config(vllm_config)
+            self.specialized_decode_config = None
+        else:
+            self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
         if self.specialized_decode_config is not None:
             # Only then does the model pick its model state; otherwise the model runner
@@ -1728,6 +1750,14 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def process_weights_after_loading(self) -> None:
+        if self._use_nvfp4_decode:
+            from .nvfp4_decode.runtime.decode import SpecializedDecode
+
+            # The loader invokes this hook after quantization and all submodules.
+            # Rebuild after reload because the kernels bind weight addresses.
+            self._nvfp4_decode = SpecializedDecode(self.model)
+
     def build_specialized_decode(self) -> "SpecializedDecode":
         from .specialized_decode.runtime.decode import SpecializedDecode
 
@@ -1753,7 +1783,11 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
-        decode = self.specialized_decode
+        decode: SpecializedDecode | Nvfp4Decode | None = self.specialized_decode
+        if self._use_nvfp4_decode:
+            if self._nvfp4_decode is None:
+                raise RuntimeError("NVFP4 decode requires post-load initialization")
+            decode = self._nvfp4_decode
         if decode is None:
             return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
         step = decode.plan(positions, intermediate_tensors)
