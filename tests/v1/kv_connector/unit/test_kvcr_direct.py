@@ -128,7 +128,13 @@ def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher
     assert extra["guard_pool_bytes"] == budget
     assert extra["cpu_bytes_to_use"] == 0
     assert not extra["direct_refresh_on_finish"]
-    assert extra["direct_refresh_on_arrival_min_blocks"] == 0
+    assert extra["direct_refresh_on_arrival_min_blocks"] == 1024
+    monkeypatch.setenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "0")
+    disabled = launcher.config_for("guard.sock", "digest", budget)
+    assert (
+        disabled["kv_connector_extra_config"]["direct_refresh_on_arrival_min_blocks"]
+        == 0
+    )
     monkeypatch.setenv("DIRECT_REFRESH_ON_FINISH", "1")
     monkeypatch.setenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "512")
     cfg = launcher.config_for("guard.sock", "digest", budget)
@@ -151,6 +157,7 @@ def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher
 
 @pytest.mark.parametrize(("width", "block"), [(1, 32), (3, 64), (4, 128), (8, 16)])
 def test_sharded_spec_and_launcher(monkeypatch, launcher, width, block):
+    monkeypatch.delenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", raising=False)
     monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
     monkeypatch.setenv("DIRECT_TP_SIZE", str(width))
     monkeypatch.setenv("DIRECT_RANK_LOCAL", "1")
@@ -164,6 +171,9 @@ def test_sharded_spec_and_launcher(monkeypatch, launcher, width, block):
     assert config.extra_config["direct_rank_local"]
     assert not config.extra_config["direct_mla_single"]
     assert config.extra_config["router_hint_block_size"] == block
+    assert (
+        config.extra_config["direct_refresh_on_arrival_min_blocks"] == 65_536 // block
+    )
     assert not spec.KVCRDirectGuardSpec(config).replicated_layout
     binding = launcher.endpoint()
     local = launcher.storage_identity(budget, (), binding)
@@ -374,6 +384,21 @@ def test_arrival_uses_only_contiguous_quorum(monkeypatch, clients, sharded):
         manager.shutdown()
 
 
+@pytest.mark.parametrize("limit, pages", [(128, 0), (129, 2), (192, 2), (193, 3)])
+def test_arrival_requires_lookahead_inside_load_limit(client, limit, pages):
+    cfg = _config()
+    cfg.extra_config.update(
+        metadata_inventory_gate=True, direct_refresh_on_arrival_min_blocks=2
+    )
+    manager = DirectGuardManager(cfg, client=client)
+    manager._local_ready.update(KEYS)
+    ctx = _ArrivalRequest()
+    ctx.status.config.num_hash_lookahead_tokens = 1
+    ctx.status.max_load_tokens = limit
+    manager.on_new_request(ctx)
+    assert tuple(manager._requests["r"].touched) == KEYS[:pages]
+
+
 @pytest.mark.parametrize("threshold", [-1, True, "3", 65537])
 def test_arrival_rejects_invalid_threshold(threshold):
     cfg = _config()
@@ -427,7 +452,7 @@ def test_arrival_skips_ineligible_or_cancelled_requests(case, clients, hint):
         elif case == "window":
             ctx.status.config.kv_group_configs[0].sliding_window_size_in_chunks = 1
         elif case == "lookahead":
-            ctx.status.config.num_hash_lookahead_tokens = 1
+            ctx.status.config.num_hash_lookahead_tokens = 2
         elif case == "resumable":
             req.resumable = True
         elif case == "disabled":

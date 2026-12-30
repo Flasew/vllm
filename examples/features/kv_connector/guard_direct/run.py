@@ -135,6 +135,9 @@ def endpoint():
 def config_for(sock, digest, budget):
     binding = endpoint()
     sharded = rank_local()
+    tokens = block_tokens()
+    # Refresh long prefixes even when a GPU hit skips the host load.
+    min_blocks = (65_536 + tokens - 1) // tokens
     if binding:
         host, port = binding
         control = dict(
@@ -155,7 +158,7 @@ def config_for(sock, digest, budget):
             "spec_module_path": f"{placement.__package__}.spec",
             "cpu_bytes_to_use": 0,
             "guard_pool_bytes": budget,
-            "router_hint_block_size": block_tokens(),
+            "router_hint_block_size": tokens,
             "guard_socket_path": str(sock),
             "compatibility_digest": digest,
             **control,
@@ -165,7 +168,7 @@ def config_for(sock, digest, budget):
             "direct_rank_local": sharded,
             "direct_refresh_on_finish": enabled("DIRECT_REFRESH_ON_FINISH", "0"),
             "direct_refresh_on_arrival_min_blocks": int(
-                os.getenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "0")
+                os.getenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", str(min_blocks))
             ),
             "direct_rank_nics": enabled("DIRECT_RANK_NICS"),
             "metadata_max_keys_per_request": 524288,

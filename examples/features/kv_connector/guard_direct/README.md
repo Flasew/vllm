@@ -144,16 +144,19 @@ so vLLM can recompute if the peer evicts a page before delivery.
 If a lookup expires, the scheduler can retry once per request. On further
 expiry it treats the affected keys as misses so the request can recompute.
 
-### Optional host recency updates
+### Host recency updates
 
 GPU hits can bypass Guard and leave a hot prefix vulnerable to eviction.
-Both options below default to off. Neither pins or fetches pages.
+The launcher refreshes long prefixes on arrival. Neither option pins or fetches pages.
 
 - `DIRECT_REFRESH_ON_FINISH=1` refreshes committed keys still resident
-  when a request ends, adding work proportional to prefix length.
-- `DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS=512` refreshes a contiguous
-  resident prefix of at least 512 blocks at the next scheduler flush.
+  when a request ends. This extra pass is off by default.
+- `DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS` controls the minimum contiguous
+  resident prefix. The launcher defaults to 65,536 tokens rounded up to
+  whole blocks (1,024 blocks of 64 or 512 of 128). Set it to 0 to disable.
   Only unhinted, non-resumable requests eligible for local reads qualify.
+  With one-token hash lookahead, the following token must also be inside
+  the allowed prompt prefix for a block to count.
 
 ## Restart workers without dropping the pool
 

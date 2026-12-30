@@ -29,7 +29,7 @@ def arrival_prefix(ctx, state, manager):
         return ()
     if req.resumable or req.skip_reading_external_kv:
         return ()
-    if len(cfg.kv_group_configs) != 1 or cfg.num_hash_lookahead_tokens:
+    if len(cfg.kv_group_configs) != 1 or cfg.num_hash_lookahead_tokens not in (0, 1):
         return ()
     group = cfg.kv_group_configs[0]
     stride = group.hashes_per_chunk
@@ -42,6 +42,9 @@ def arrival_prefix(ctx, state, manager):
     limit = req.num_prompt_tokens
     if status.max_load_tokens is not None:
         limit = min(limit, status.max_load_tokens)
+    # MTP hashes a page with the next token. Keep that token inside the
+    # allowed prompt prefix even when the request already has more hashes.
+    limit -= cfg.num_hash_lookahead_tokens
     pages = min(limit // group.tokens_per_chunk, len(req.block_hashes) // stride)
     if not manager._arrival_min_blocks <= pages <= manager._max_keys:
         return ()
