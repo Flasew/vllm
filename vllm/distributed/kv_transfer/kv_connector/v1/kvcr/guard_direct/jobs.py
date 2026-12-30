@@ -55,6 +55,7 @@ class IOJob:
     ready_event: object
     page_bytes: int
     submitted: float = field(default_factory=time.monotonic)
+    expedited: bool = False
     failed: bool = False
 
     def __post_init__(self):

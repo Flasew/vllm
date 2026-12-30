@@ -5,10 +5,12 @@
 
 import importlib.util
 from contextlib import closing
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
 import pytest
+import zmq
 
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
     metadata,
@@ -23,6 +25,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata imp
     PENDING,
     RankQuorum,
     Response,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.worker import (
+    DirectIOActor,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -45,6 +50,21 @@ from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("kvcr") is None, reason="KVCR is not installed"
 )
+
+
+@pytest.fixture
+def actor():
+    actor = DirectIOActor(_config(), SimpleNamespace(labels=("p0",)))
+    actor.client = Mock()
+    actor.client.poll_completed.return_value = []
+    return actor
+
+
+def _worker_query(actor, keys):
+    request = metadata.Request(id=1, kind="query", keys=keys, request_id="req")
+    reply = Response(1)
+    actor._dispatch(request, reply)
+    return reply
 
 
 @pytest.mark.parametrize("width", [1, 2, 3, 4, 8, 255, 256])
@@ -254,6 +274,47 @@ def test_quorum_checks_every_rank_even_when_others_hit(clients, bad):
             quorum.drain()
 
 
+def test_hint_is_forwarded_and_retired_after_the_transfer(actor, hint):
+    actor._dispatch(metadata.Request(0, "hint", "req", hint=hint), Response(0))
+    args = actor.client.submit_hint.call_args.args
+    assert args[1] == "req" and args[0].message_id == "m"
+    actor.jobs[3] = Mock(request_id="req")
+    actor._dispatch(metadata.Request(1, "finish", "req"), Response(1))
+    actor.client.discard_hint.assert_not_called()
+    actor.jobs.clear()
+    actor._poll()
+    actor.client.discard_hint.assert_called_once_with("req")
+
+
+def test_reply_retries_until_sent_or_scheduler_disconnects(actor):
+    socket = Mock()
+    poll = msgspec.msgpack.encode(metadata.Request(1, "poll"))
+    socket.recv_multipart.side_effect = [[b"id", poll], zmq.Again()]
+    socket.send_multipart.side_effect = [zmq.Again(), zmq.ZMQError(zmq.EHOSTUNREACH)]
+    actor._dispatch = Mock()
+    actor._metadata(socket)
+    actor._metadata(socket)
+    actor._dispatch.assert_called_once()
+    first, retry = socket.send_multipart.call_args_list
+    assert first == retry
+    assert actor._reply is None
+
+
+def test_local_query_preserves_order(actor):
+    from kvcr.types import CacheTier, QueryStatus
+
+    hit = QueryStatus.HIT, CacheTier.LOCAL_G2
+    miss = QueryStatus.MISS, None
+    actor.client.query.return_value = [hit, miss, hit, hit]
+    assert _worker_query(actor, KEYS).statuses == [
+        LOCAL,
+        MISS,
+        LOCAL,
+        LOCAL,
+    ]
+    actor.client.query.assert_called_once_with(KEYS, None)
+
+
 def test_replicated_lookup_returns_original_order_with_empty_owner(quorum, clients):
     qid = quorum.request("query", "r", KEYS)
     hit, miss, wait = LOCAL, MISS, PENDING
@@ -265,6 +326,14 @@ def test_replicated_lookup_returns_original_order_with_empty_owner(quorum, clien
     ]
     [merged] = quorum.drain()
     assert merged.statuses == [wait, hit, miss, hit]
+
+
+def test_invalid_native_hit_tier_is_rejected(actor):
+    from kvcr.types import CacheTier, QueryStatus
+
+    actor.client.query.return_value = [(QueryStatus.HIT, CacheTier.REMOTE_G2)]
+    with pytest.raises(ValueError, match="status"):
+        _worker_query(actor, KEYS[:1])
 
 
 def test_duplicate_rank_reply_cannot_complete_a_quorum(quorum, clients):
