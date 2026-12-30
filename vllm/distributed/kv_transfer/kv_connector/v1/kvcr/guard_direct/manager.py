@@ -79,6 +79,13 @@ class DirectGuardManager(OffloadingManager):
         if type(ttl) is not int or not 1 <= ttl <= 5000:
             raise ValueError("metadata_status_ttl_ms must be an integer in [1, 5000]")
         self._status_ttl = ttl / 1000
+        self._refresh_on_finish = extra.get("direct_refresh_on_finish", False)
+        if type(self._refresh_on_finish) is not bool:
+            raise ValueError("direct_refresh_on_finish must be a boolean")
+        threshold = extra.get("direct_refresh_on_arrival_min_blocks", 0)
+        if type(threshold) is not int or not 0 <= threshold <= self._max_keys:
+            raise ValueError("direct_refresh_on_arrival_min_blocks outside key budget")
+        self._arrival_min_blocks = threshold
         if client is None:
             client = RankQuorum(
                 config, max_pending=int(extra.get("metadata_max_pending", 1024))
@@ -169,7 +176,13 @@ class DirectGuardManager(OffloadingManager):
             state.known.intersection_update(state.inflight | state.touched.keys())
 
     def on_new_request(self, req_context):
-        self._state(req_context)
+        state = self._state(req_context)
+        if self._arrival_min_blocks:
+            from .refresh import arrival_prefix
+
+            prefix = arrival_prefix(req_context, state, self)
+            if prefix:
+                self.touch(prefix, req_context)
         return RequestOffloadingContext()
 
     def prepare_load(self, keys, req_context):
@@ -205,8 +218,15 @@ class DirectGuardManager(OffloadingManager):
     def on_request_finished(self, req_context):
         rid = req_context.req_id
         state = self._requests.pop(rid, None)
-        if state and state.hint_id:
-            self._finishes.append((state.hint_id, state.pending_hint))
+        if state is None:
+            return
+        prefix = ()
+        if self._refresh_on_finish and not state.load_failed:
+            from .refresh import completed_prefix
+
+            prefix = completed_prefix(req_context, self._max_keys)
+        if state.hint_id or prefix:
+            self._finishes.append((state.hint_id or rid, state.pending_hint, prefix))
 
     def _accept_query(self, query, response):
         rid, state, keys, epoch, deadline = query
@@ -305,11 +325,11 @@ class DirectGuardManager(OffloadingManager):
         try:
             # Finish old request generations first. Never replay an accepted hint.
             while self._finishes:
-                rid, pending = self._finishes[0]
+                rid, pending, prefix = self._finishes[0]
                 if pending is not None:
                     self._control("hint", rid, hint=pending)
-                    self._finishes[0] = (rid, None)
-                self._control("finish", rid)
+                    self._finishes[0] = (rid, None, prefix)
+                self._control("finish", rid, prefix)
                 self._finishes.popleft()
             for rid, state in self._requests.items():
                 self._submit_request(rid, state)

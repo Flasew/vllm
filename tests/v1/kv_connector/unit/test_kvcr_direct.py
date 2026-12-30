@@ -6,7 +6,7 @@
 import importlib.util
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import msgspec
 import pytest
@@ -44,6 +44,7 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
     ReqContext,
+    TierFilter,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
@@ -164,6 +165,244 @@ def test_hint_requires_scoped_control_message(quorum, clients, hint):
         quorum.request("hint", "r")
     for client in clients:
         assert not client.outbox
+
+
+class _ArrivalRequest(ReqContext):
+    def __init__(self):
+        super().__init__("r")
+        # Two hashes per packed page. The last page is incomplete.
+        req = SimpleNamespace(
+            num_prompt_tokens=255,
+            block_hashes=[h for key in KEYS for h in (b"unused", key[:-4])],
+            is_finished=lambda: False,
+            resumable=False,
+            skip_reading_external_kv=False,
+        )
+        group = SimpleNamespace(
+            group_idx=0,
+            tokens_per_block=64,
+            tokens_per_chunk=64,
+            hashes_per_chunk=2,
+            requires_cow_source=False,
+            sliding_window_size_in_chunks=None,
+        )
+        self.status = SimpleNamespace(
+            req=req,
+            req_context=self,
+            finished_signaled=False,
+            load_failed=False,
+            max_load_tokens=None,
+            config=SimpleNamespace(
+                kv_group_configs=(group,),
+                tokens_per_hash=32,
+                num_hash_lookahead_tokens=0,
+            ),
+        )
+        self._scheduler = SimpleNamespace(
+            _req_status={"r": self.status},
+            _offloading_enabled=True,
+            access_mode=SimpleNamespace(can_read=True),
+        )
+
+
+@pytest.mark.parametrize("clients", [2, 3, 8], indirect=True)
+@pytest.mark.parametrize("sharded", [True, False])
+def test_arrival_uses_only_contiguous_quorum(monkeypatch, clients, sharded):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    cfg = _config(single=not sharded, rank_local=sharded, width=len(clients))
+    cfg.extra_config.update(
+        metadata_inventory_gate=True, direct_refresh_on_arrival_min_blocks=2
+    )
+    manager = DirectGuardManager(cfg)
+    try:
+        manager.on_schedule_end(None)
+        for rank, client in enumerate(clients):
+            # A hole on just one rank breaks a sharded prefix for every rank.
+            keys = (
+                [k for k in KEYS if (k != KEYS[2] or rank != 0)]
+                if sharded
+                else [k for k in KEYS if placement.owner(k, len(clients)) == rank]
+            )
+            events = [dict(tier="LOCAL_G2", removed=False, keys=keys)] if keys else []
+            client.drain.return_value = [Response(0, events=events)]
+        manager._drain()
+        ctx = _ArrivalRequest()
+        manager.on_new_request(ctx)
+        prefix = KEYS[:2] if sharded else KEYS[:3]
+        state = manager._requests["r"]
+        assert tuple(state.touched) == prefix
+        assert not state.hits and not state.queued and not ctx._offload_key_positions
+        for client in clients:
+            client.drain.return_value = []
+            client.outbox.clear()
+        manager.on_schedule_end(None)
+        assert not state.touched and not state.known
+        for rank, client in enumerate(clients):
+            part = [
+                k for k in prefix if sharded or placement.owner(k, len(clients)) == rank
+            ]
+            first = _sent(client)[0]
+            assert first.kind == ("touch" if part else "poll")
+            assert first.request_id == ("r" if part else "")
+            assert first.keys == part
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("threshold", [-1, True, "3", 65537])
+def test_arrival_rejects_invalid_threshold(threshold):
+    cfg = _config()
+    cfg.extra_config["direct_refresh_on_arrival_min_blocks"] = threshold
+    with pytest.raises(ValueError, match="direct_refresh_on_arrival_min_blocks"):
+        DirectGuardManager(cfg, client=Mock())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "default",
+        "tier",
+        "skip",
+        "hint",
+        "abort",
+        "waiting",
+        "untracked",
+        "window",
+        "disabled",
+        "failed",
+        "short",
+        "cap",
+        "cancel",
+        "resumable",
+        "lookahead",
+    ],
+)
+def test_arrival_skips_ineligible_or_cancelled_requests(case, clients, hint):
+    cfg = _config()
+    cfg.extra_config.update(
+        metadata_inventory_gate=True, direct_persistent=case == "waiting"
+    )
+    if case != "default":
+        cfg.extra_config["direct_refresh_on_arrival_min_blocks"] = 3
+    manager = DirectGuardManager(cfg)
+    try:
+        manager._local_ready.update(KEYS)
+        ctx = _ArrivalRequest()
+        req = ctx.status.req
+        if case == "tier":
+            ctx.load_tier_filter = TierFilter()
+        elif case == "skip":
+            req.skip_reading_external_kv = True
+        elif case == "hint":
+            ctx.kv_hints = msgspec.convert(hint, type=KvHintsEnvelope)
+        elif case == "abort":
+            req.is_finished = lambda: True
+        elif case == "untracked":
+            ctx._scheduler._req_status.clear()
+        elif case == "window":
+            ctx.status.config.kv_group_configs[0].sliding_window_size_in_chunks = 1
+        elif case == "lookahead":
+            ctx.status.config.num_hash_lookahead_tokens = 1
+        elif case == "resumable":
+            req.resumable = True
+        elif case == "disabled":
+            ctx._scheduler.access_mode.can_read = False
+        elif case == "failed":
+            ctx.status.load_failed = True
+        elif case == "short":
+            req.num_prompt_tokens = 191
+        elif case == "cap":
+            ctx.status.max_load_tokens = 191
+        manager.on_new_request(ctx)
+        assert bool(manager._requests["r"].touched) == (case == "cancel")
+        manager.on_request_finished(ctx)
+        manager.on_schedule_end(None)
+        for client in clients:
+            assert all(c.kind != "touch" for c in _sent(client))
+    finally:
+        manager.shutdown()
+
+
+class _CompletedRequest(ReqContext):
+    # The last sampled token has no KV. One more block is in flight.
+    num_computed_tokens = 320
+    num_in_flight_tokens = 64
+    num_prompt_tokens = 128
+    num_tokens = 256
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_refresh_piggybacks_on_every_finish(monkeypatch, clients, hint, sharded):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    cfg = _config(single=not sharded, rank_local=sharded)
+    cfg.extra_config.update(direct_refresh_on_finish=True, metadata_max_pending=1)
+    manager = DirectGuardManager(cfg)
+    try:
+        ctx = _CompletedRequest(
+            "r", kv_hints=msgspec.convert(hint, type=KvHintsEnvelope)
+        )
+        # Simulate GPU-only reuse. No lookup, load, or store in Guard.
+        manager.on_new_request(ctx)
+        for i in reversed(range(len(KEYS))):
+            ctx.set_offload_key_position(KEYS[i], (i + 1) * 64)
+        manager.on_request_finished(ctx)
+        ctx._offload_key_positions.clear()
+        # A full mailbox after the hint must preserve the refresh batch
+        # and retire each generation once, including owners with no keys.
+        manager.on_schedule_end(None)
+        for client in clients:
+            assert len(client.outbox) == 1
+            client.drain.side_effect = [[Response(0)], []]
+        manager.on_schedule_end(None)
+        for rank, client in enumerate(clients):
+            first, finish = _sent(client)
+            assert first.kind == "hint"
+            expected = [
+                k
+                for k in KEYS[:3]
+                if sharded or placement.owner(k, len(clients)) == rank
+            ]
+            assert finish == metadata.Request(1, "finish", first.request_id, expected)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    "case", ["default", "failed", "unknown", "oversize", "inflight"]
+)
+def test_refresh_ignores_uncommitted_keys(case):
+    cfg = _config()
+    if case != "default":
+        cfg.extra_config["direct_refresh_on_finish"] = True
+    if case == "oversize":
+        cfg.extra_config["metadata_max_keys_per_request"] = 1
+    client = Mock()
+    client.drain.return_value = []
+    manager = DirectGuardManager(cfg, client=client)
+    try:
+        ctx = ReqContext("r") if case == "unknown" else _CompletedRequest("r")
+        if case == "inflight":
+            ctx.num_prompt_tokens = ctx.num_tokens = 320
+            ctx.num_in_flight_tokens = 256
+        manager.on_new_request(ctx)
+        ctx.set_offload_key_position(KEYS[1], 128)
+        ctx.set_offload_key_position(KEYS[0], 64)
+        if case == "failed":
+            manager.mark_load_failure(ctx.req_id)
+        manager.on_request_finished(ctx)
+        manager.on_schedule_end(None)
+        expected = [call("finish", "r", KEYS[:1])] if case == "inflight" else []
+        assert client.request.call_args_list == [*expected, call("poll")]
+    finally:
+        manager.shutdown()
+
+
+def test_finish_retires_hint_even_when_refresh_fails(actor):
+    actor.client.align_sequence.side_effect = RuntimeError("unavailable")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        actor._dispatch(metadata.Request(1, "finish", "busy", list(KEYS)), Response(1))
+    actor._poll()
+    actor.client.discard_hint.assert_called_once_with("busy")
 
 
 def test_replica_quorum_and_withdrawal(clients):
