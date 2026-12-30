@@ -10,6 +10,7 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 
 import msgspec
 import zmq
@@ -28,7 +29,7 @@ from .metadata import (
     Response,
     metadata_endpoint,
 )
-from .placement import DIRECT_TRANSPORT, rank_devices, router_hash
+from .placement import DIRECT_TRANSPORT, owner, rank_devices, router_hash, stripes
 
 # Never release GPU registrations while native DMA could still reach them.
 _RETAINED_NONQUIESCENT_WORKERS = set()
@@ -99,9 +100,13 @@ class DirectIOActor(threading.Thread):
         self.rank = config.parallel.rank
         self.config, self.layout = config, layout
         extra = config.extra_config
+        self.single = (
+            extra.get("direct_mla_single", False) and config.parallel.tp_size > 1
+        )
         self.chunk_limit = int(extra.get("direct_keys_per_operation", 256))
         if not 1 <= self.chunk_limit <= 4096:
             raise ValueError("Invalid direct keys-per-operation bound")
+        self.stripe_limit = min(self.chunk_limit, 64)
         self.labels = list(layout.labels)
         self.agent = "KVCR-DIRECT-" + uuid.uuid4().hex
         self.hazards = GPUHazards(self.agent, layout.labels)
@@ -115,12 +120,13 @@ class DirectIOActor(threading.Thread):
         self.completed = queue.SimpleQueue()
         self.error = None
         self.quiescent = False
-        self.control = self.client = None
+        self.control = self.client = self.executor = self.fanout = None
         self.inventory = []
         self._reply = None
         self.finished_requests = set()
         self.jobs = OrderedDict()
         self.operation_jobs = {}
+        self.load_order = deque()
         self._load_streak = 0
 
     def _create_client(self):
@@ -254,6 +260,11 @@ class DirectIOActor(threading.Thread):
         for _ in range(self.incoming.qsize()):
             job = self.incoming.get_nowait()
             self.jobs[job.job_id] = job
+            if job.full_mapping is not None:
+                self.load_order.append(job)
+                job.stripes.extend(
+                    stripes(job.full_mapping, self.stripe_limit, self.layout.tp_size)
+                )
 
     def _launch(self):
         if not self.jobs or len(self.operation_jobs) >= self.MAX_OPERATIONS:
@@ -278,7 +289,10 @@ class DirectIOActor(threading.Thread):
             else:
                 job = (urgent or loads).popleft()
                 self._load_streak += 1
-            keys = job.unsent[: self.chunk_limit]
+            limit = (
+                self.stripe_limit if job.full_mapping is not None else self.chunk_limit
+            )
+            keys = job.unsent[:limit]
             refs = MemoryRefBatch(
                 end_point_name=self.agent,
                 keys=keys,
@@ -300,6 +314,31 @@ class DirectIOActor(threading.Thread):
             elif job.unsent and job.kind == "store" and (urgent or loads):
                 stores.append(job)
 
+    def _advance_exchanges(self):
+        # Redistribute in scheduler order even when native batches finish out of order.
+        while self.load_order:
+            job = self.load_order[0]
+            if not job.ready():
+                return
+            while job.stripes:
+                stripe = job.stripes[0]
+                if not job.pending_keys.isdisjoint(stripe) or self.hazards.blocks(
+                    stripe.values()
+                ):
+                    return
+                self.visibility.complete_reads()
+                future = self.executor.submit(
+                    self.fanout.exchange,
+                    job.job_id,
+                    stripe,
+                    job.failed,
+                    len(job.full_mapping),
+                )
+                job.exchanges.append(future)
+                job.stripes.popleft()
+            job.exchanges[-1].add_done_callback(lambda _: self.wakeup.set())
+            self.load_order.popleft()
+
     def _poll(self):
         for handle, entries in self.client.poll_completed():
             job, remaining = self.operation_jobs[handle]
@@ -310,6 +349,7 @@ class DirectIOActor(threading.Thread):
             job.pending_keys.difference_update(entries)
             if not remaining:
                 del self.operation_jobs[handle]
+        self._advance_exchanges()
         for job_id, job in list(self.jobs.items()):
             result = job.try_result(self.hazards, self.visibility)
             if result is not None:
@@ -330,6 +370,13 @@ class DirectIOActor(threading.Thread):
             if self.visibility is None:
                 self.visibility = GPUVisibility.for_device(self.layout.device_index)
             self.client = self._create_client()
+            if self.single:
+                from .nixl_peer import NixlFanout
+
+                self.fanout = NixlFanout(self.rank, self.layout)
+                self.executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="mla"
+                )
             with zmq.Context() as context, context.socket(zmq.ROUTER) as socket:
                 socket.linger = 0
                 # Otherwise ROUTER silently drops a reply when its queue fills.
@@ -353,6 +400,10 @@ class DirectIOActor(threading.Thread):
             self.ready.set()
         finally:
             try:
+                if self.executor is not None:
+                    self.executor.shutdown(wait=True, cancel_futures=True)
+                if self.fanout is not None:
+                    self.fanout.close()
                 if self.client is not None:
                     self.client.close()
                     self.quiescent = True
@@ -373,6 +424,7 @@ class DirectGuardWorker(OffloadingWorker):
         self.actor = DirectIOActor(config, self.layout)
         self._active: dict[int, tuple[bool, float]] = {}  # synchronous, deadline
         self._finished = {}
+        self.overlap_nixl = self.actor.single and os.getenv("DIRECT_ASYNC_NIXL") == "1"
         self.actor.start()
         if not self.actor.ready.wait(950):
             self.actor.stop_requested.set()
@@ -395,6 +447,13 @@ class DirectGuardWorker(OffloadingWorker):
         mapping = self.layout.map_indices(spec.keys, gpu_spec)
         if kind == "load" and len(set(mapping.values())) != len(mapping):
             raise ValueError("Duplicate GPU destination in Direct load")
+        full_mapping = mapping if self.actor.single and kind == "load" else None
+        if self.actor.single:
+            mapping = {
+                k: row
+                for k, row in mapping.items()
+                if owner(k, self.layout.tp_size) == self.rank
+            }
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self.layout.device_index))
         job = IOJob(
@@ -404,6 +463,7 @@ class DirectGuardWorker(OffloadingWorker):
             mapping,
             ready,
             self.layout.page_bytes,
+            full_mapping,
             expedited=expedited,
         )
         self.actor.incoming.put(job)

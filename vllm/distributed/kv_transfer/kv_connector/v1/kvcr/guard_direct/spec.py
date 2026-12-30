@@ -45,18 +45,20 @@ class KVCRDirectGuardSpec(OffloadingSpec):
             or not 0 < budget * tp <= MAX_HOST_GIB * GIB
         ):
             raise ValueError("Invalid page-aligned Guard share or aggregate budget")
-        if extra.get("direct_mla_single"):
-            raise ValueError("Only rank-local storage is supported")
+        single = extra.get("direct_mla_single", False)
         rank_local = extra.get("direct_rank_local", False)
-        if type(rank_local) is not bool or (rank_local and not INSTANCE_MODE):
+        if type(single) is not bool or type(rank_local) is not bool:
+            raise ValueError("Direct layout flags must be boolean")
+        if rank_local and (single or not INSTANCE_MODE):
             raise ValueError("Rank-local Guard requires its own single endpoint")
-        block = validate_page_span(config, required=rank_local)
-        if rank_local and (
-            self.tokens_per_block != (block,) or config.replicated_layout
+        block = validate_page_span(config, required=single or rank_local)
+        # Never set spec.replicated_layout. Every rank has rows to store.
+        if (single or rank_local) and (
+            self.tokens_per_block != (block,)
+            or config.replicated_layout is not (single and tp > 1)
         ):
-            raise ValueError(
-                f"Rank-local Guard requires one matching {block}-token group"
-            )
+            mode = "Single-copy MLA" if single else "Rank-local Guard"
+            raise ValueError(f"{mode} requires one matching {block}-token group")
         for name in ("guard_socket_path", "compatibility_digest"):
             if not isinstance(extra.get(name), str) or not extra[name]:
                 raise ValueError(f"direct Guard requires {name}")

@@ -14,6 +14,10 @@ class KVCRDirectGuardConnector(OffloadingConnector):
     def kv_cache_access(cls, kv_transfer_config):
         from vllm.config.kv_transfer import KVCacheAccess
 
+        # NIXL registers these GPU addresses with UCX. v0.35 must back each
+        # extensible KV segment with a single physical allocation.
+        if kv_transfer_config.kv_connector_extra_config.get("direct_mla_single"):
+            return KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FABRIC
         return KVCacheAccess.REGISTERS
 
     @classmethod
@@ -34,3 +38,14 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         for request_id in connector_output.failed_recving or ():
             self.connector_scheduler.manager.mark_load_failure(request_id)
         super().update_connector_output(connector_output)
+
+    def start_load_kv(self, forward_context, **kwargs) -> None:
+        # vLLM 0.35 waits for sync jobs here and keeps async destinations
+        # reserved until all ranks report finished_recving.
+        jobs = self._connector_metadata.load_jobs
+        super().start_load_kv(forward_context, **kwargs)
+        if jobs:
+            worker = self.connector_worker.worker
+            if worker.actor.single and not worker.overlap_nixl:
+                # Synchronous NIXL redistribution must finish before compute.
+                worker.wait(set(jobs))

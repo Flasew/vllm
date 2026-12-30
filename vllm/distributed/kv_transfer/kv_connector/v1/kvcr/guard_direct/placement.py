@@ -68,3 +68,14 @@ def owner(key: bytes, tp=None) -> int:
     if width & (width - 1) == 0:
         return key[-5] & (width - 1)
     return router_hash(key) % width
+
+
+def stripes(mapping, limit, tp):
+    """One GPU exchange per slice across all owners, including empty owners."""
+    groups = [[] for _ in range(tp)]
+    for key in mapping:
+        groups[owner(key, tp)].append(key)
+    for offset in range(0, max(map(len, groups)), limit):
+        yield {
+            k: mapping[k] for group in groups for k in group[offset : offset + limit]
+        }

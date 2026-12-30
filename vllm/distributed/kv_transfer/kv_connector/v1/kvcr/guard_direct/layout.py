@@ -48,6 +48,13 @@ class PackedLayout:
             )
         if len(caches.group_data_refs) != 1 or not caches.group_data_refs[0]:
             raise ValueError("Unexpected group references")
+        single = getattr(config, "extra_config", {}).get("direct_mla_single", False)
+        if single and (
+            len(caches.tensors) != 1
+            or len(caches.group_data_refs[0]) != 1
+            or caches.group_data_refs[0][0].tensor_idx != 0
+        ):
+            raise ValueError("Single-copy Guard requires one packed tensor")
         self.caches = caches
         self.group_suffix = config.groups[0].group_id.to_bytes(4, "big")
         first = caches.tensors[0].tensor
@@ -73,6 +80,14 @@ class PackedLayout:
                 )
             ):
                 raise ValueError("Unsupported cache geometry or canonical mapping")
+            if single and (
+                ref.mapping is not None
+                or size != int(tensor.shape[1])
+                or size != tensor.stride(0)
+                or size % 8
+                or tensor.data_ptr() % 8
+            ):
+                raise ValueError("Single-copy Guard requires a full packed page")
             self.regions.append(
                 dict(
                     mem_type="VRAM",

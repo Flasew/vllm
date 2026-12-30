@@ -283,6 +283,18 @@ def test_layout_rejects_wrong_address(monkeypatch):
         layout.map_indices(keys, pointers)
 
 
+@pytest.mark.parametrize("replicated", [True, False])
+def test_placement_uses_transfer_config(monkeypatch, replicated):
+    from vllm.config.kv_transfer import KVCacheAccess
+
+    # A stale process environment must not determine the new instance's layout.
+    monkeypatch.setenv("DIRECT_MLA_FANOUT", "" if replicated else "nixl")
+    cfg = SimpleNamespace(kv_connector_extra_config={"direct_mla_single": replicated})
+    access = connector.KVCRDirectGuardConnector.kv_cache_access(cfg)
+    assert access & KVCacheAccess.REGISTERS
+    assert bool(access & KVCacheAccess.EXPORTS_FABRIC) == replicated
+
+
 @pytest.fixture
 def client():
     transport = Mock()
