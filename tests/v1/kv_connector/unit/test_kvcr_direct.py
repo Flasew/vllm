@@ -527,6 +527,25 @@ def test_local_query_preserves_order(actor):
     actor.client.query.assert_called_once_with(KEYS, None)
 
 
+@pytest.mark.parametrize("kind", ["load", "store"])
+def test_transfer_batch_keeps_all_pieces_on_the_same_gpu_row(kind):
+    from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.jobs import (
+        IOJob,
+    )
+
+    actor = DirectIOActor(_config(), SimpleNamespace(labels=("k", "v")))
+    actor.client = Mock()
+    rows = [8, 2, 11, 4]
+    actor.jobs[0] = IOJob(0, kind, "r", dict(zip(KEYS, rows)), None, 128)
+    actor._launch()
+    submit = actor.client.deposit if kind == "store" else actor.client.deliver
+    batch = submit.call_args.args[0]
+    if kind == "store":
+        submit.assert_called_once_with(batch, expected_layout=["k", "v"])
+    assert tuple(batch.keys) == KEYS and tuple(batch.labels) == ("k", "v")
+    assert batch.end_point_name == actor.agent and batch.element_indices == rows
+
+
 def test_replicated_lookup_returns_original_order_with_empty_owner(quorum, clients):
     qid = quorum.request("query", "r", KEYS)
     hit, miss, wait = LOCAL, MISS, PENDING
@@ -572,7 +591,7 @@ def test_load_failure_before_forward(monkeypatch, expedited, actor):
     actor.client.deliver.side_effect = range(actor.MAX_OPERATIONS)
     actor._ingest()
     actor._launch()
-    assert list(actor.client.deliver.call_args_list[0].args[0]) == [KEYS[0]]
+    assert actor.client.deliver.call_args_list[0].args[0].keys == [KEYS[0]]
     if expedited:
         # An urgent load keeps its place until the last chunk is submitted.
         assert [actor.operation_jobs[i][0].job_id for i in range(3)] == [5, 6, 6]
