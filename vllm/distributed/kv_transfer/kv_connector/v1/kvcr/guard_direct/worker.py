@@ -1,0 +1,437 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""One thread owns the KVCR client. vLLM retains pages until jobs complete."""
+
+import os
+import queue
+import threading
+import time
+import traceback
+import uuid
+from collections import OrderedDict, deque
+
+import msgspec
+import zmq
+
+from vllm.v1.kv_offload.base import OffloadingWorker
+
+from .jobs import GPUHazards, IOJob
+from .layout import GPUVisibility, PackedLayout
+from .metadata import (
+    LOCAL,
+    MISS,
+    PENDING,
+    MessageID,
+    Request,
+    Response,
+    metadata_endpoint,
+)
+from .placement import DIRECT_TRANSPORT, rank_devices, router_hash
+
+# Never release GPU registrations while native DMA could still reach them.
+_RETAINED_NONQUIESCENT_WORKERS = set()
+
+
+def encode_rows(rows):
+    """Validate native status/tier pairs before putting them on the wire."""
+    from kvcr.types import CacheTier, QueryStatus
+
+    if not rows:
+        return []
+    hit, miss = QueryStatus.HIT, QueryStatus.MISS
+    local = CacheTier.LOCAL_G2
+    result = []
+    for status, tier in rows:
+        if status is hit and tier is local:
+            result.append(LOCAL)
+        elif status is miss and tier is None:
+            result.append(MISS)
+        elif status is QueryStatus.FETCHING and tier is local:
+            result.append(PENDING)
+        else:
+            raise ValueError("Invalid Guard query status or tier")
+    return result
+
+
+class Keys:
+    encode_to_router = staticmethod(router_hash)
+
+
+class DirectIOActor(threading.Thread):
+    """Serialize metadata, inventory updates, and transfer submissions."""
+
+    MAX_OPERATIONS = 16
+    POLL_BATCH = 16
+
+    def __init__(self, config, layout, *, visibility=None):
+        super().__init__(name="kvcr-direct-io", daemon=True)
+        self.rank = config.parallel.rank
+        self.config, self.layout = config, layout
+        extra = config.extra_config
+        self.chunk_limit = int(extra.get("direct_keys_per_operation", 256))
+        if not 1 <= self.chunk_limit <= 4096:
+            raise ValueError("Invalid direct keys-per-operation bound")
+        self.labels = list(layout.labels)
+        self.agent = "KVCR-DIRECT-" + uuid.uuid4().hex
+        self.hazards = GPUHazards(self.agent, layout.labels)
+        self.visibility = visibility
+        self.ready = threading.Event()
+        self.stop_requested = threading.Event()
+        self.wakeup = threading.Event()
+        self.incoming = queue.Queue(maxsize=256)
+        self.completed = queue.SimpleQueue()
+        self.error = None
+        self.quiescent = False
+        self.control = self.client = None
+        self.inventory = []
+        self._reply = None
+        self.finished_requests = set()
+        self.jobs = OrderedDict()
+        self.operation_jobs = {}
+        self._load_streak = 0
+
+    def _create_client(self):
+        # The TP worker owns its process. Bind its NIC before importing NIXL.
+        extra, rank = self.config.extra_config, self.rank
+        devices = rank_devices(self.layout.tp_size)
+        os.environ["UCX_NET_DEVICES"] = devices[
+            rank if extra.get("direct_rank_nics") else 0
+        ]
+        if any(os.getenv(k) != v for k, v in DIRECT_TRANSPORT.items()):
+            raise RuntimeError("Direct Guard requires single-rail UCX transport")
+
+        import kvcr
+        from kvcr import api
+        from kvcr import config as kc
+        from kvcr.runtime import control_channels
+        from kvcr.types import CacheTier, RegionDescriptor
+
+        # Registering large Guard pools can exceed the socket default.
+        control_channels._TIMEOUT_SECONDS = 1200
+        ports = extra["control_ports"]
+        host = extra.get("control_advertise_host", "127.0.0.1")
+        if "direct_private_base" in extra:
+            from kvcr.runtime.instance import InstanceEndpoint, ShardChannel
+
+            instance = InstanceEndpoint(
+                host,
+                ports[0],
+                extra["direct_private_base"],
+                self.layout.tp_size,
+                rank_local=extra.get("direct_rank_local", False),
+            )
+            self.control = ShardChannel(instance, rank)
+        else:
+            self.control = kvcr.ZmqPeerControlChannel(host, ports[rank], host)
+
+        def inventory(event):
+            if event.tier is not CacheTier.LOCAL_G2:
+                raise RuntimeError("Unexpected direct inventory tier")
+            self.inventory.append(
+                dict(keys=list(event.keys), removed=event.removed, tier=event.tier.name)
+            )
+
+        def recovered(keys):
+            # Seed the restarted scheduler before any subsequent publications.
+            self.inventory.append(
+                dict(keys=keys, removed=False, tier="LOCAL_G2", recovered=True)
+            )
+
+        return kvcr.KVCR(
+            kc.KVCRConfig(
+                self.agent,
+                self.layout.pool_layouts,
+                operation_timeout_ms=30000,
+                abandon_timeout_ms=60000,
+                nixl_listen_port=0,
+                startup_timeout_seconds=900,
+            ),
+            api.GuardBindings(
+                framework_control=self.control,
+                key_adapter=Keys(),
+                inventory_sink=inventory,
+                recovered_local_keys=recovered
+                if extra.get("direct_persistent")
+                else None,
+                on_resilience_event=self.hazards.observe,
+                schedule_poll=self.wakeup.set,
+            ),
+            kc.KVCRBackendConfigs(
+                framework_regions=[RegionDescriptor(**r) for r in self.layout.regions],
+                remote_fw_dram=kc.RemoteFWDramOptions(
+                    opportunistic_query=False, eager_ctrl_connect=False
+                ),
+            ),
+            kc.KVCRGuardConfig(
+                extra["guard_socket_path"], rank, extra["compatibility_digest"]
+            ),
+        )
+
+    def _query(self, request, keys, reply):
+        statuses = self.client.query(keys, None)
+        reply.statuses = encode_rows(statuses)
+
+    def _dispatch(self, message: Request, response: Response):
+        request, keys = message.request_id, message.keys
+        if message.kind == "query":
+            self._query(request, keys, response)
+        elif message.kind == "hint":
+            from kvcr.hints.dispatcher import decode_hint_envelope
+
+            hint = decode_hint_envelope(msgspec.msgpack.encode(message.hint))
+            self.client.submit_hint(hint, request)
+        elif message.kind in ("touch", "finish"):
+            try:
+                if keys:
+                    self.client.align_sequence(keys, use_current_time=True)
+            finally:
+                if message.kind == "finish":
+                    self.finished_requests.add(request)
+
+    def _respond(self, payload):
+        try:
+            message = msgspec.msgpack.decode(payload, type=Request)
+        except msgspec.DecodeError as exc:
+            sequence = msgspec.msgpack.decode(payload, type=MessageID)
+            return Response(sequence.id, error=str(exc))
+        reply = Response(message.id)
+        try:
+            self._dispatch(message, reply)
+        except Exception as exc:
+            reply.error = f"{type(exc).__name__}: {exc}"
+        reply.events, self.inventory = self.inventory, []
+        return reply
+
+    def _metadata(self, socket):
+        for _ in range(self.POLL_BATCH):
+            try:
+                if self._reply is None:
+                    frames = socket.recv_multipart(flags=zmq.NOBLOCK)
+                    if len(frames) != 2:
+                        continue
+                    identity, payload = frames
+                    try:
+                        reply = self._respond(payload)
+                    except msgspec.DecodeError:
+                        continue  # No usable request ID.
+                    self._reply = [identity, msgspec.msgpack.encode(reply)]
+                socket.send_multipart(self._reply, flags=zmq.NOBLOCK)
+            except zmq.Again:
+                break  # Retain the encoded reply for the next pass.
+            except zmq.ZMQError as exc:
+                # A scheduler can shut down while we service its last poll.
+                if exc.errno != zmq.EHOSTUNREACH or self._reply is None:
+                    raise
+            self._reply = None
+
+    def _ingest(self):
+        # Single consumer. Include urgent loads anywhere in this bounded
+        # snapshot before assigning transfer slots. New arrivals wait one pass.
+        for _ in range(self.incoming.qsize()):
+            job = self.incoming.get_nowait()
+            self.jobs[job.job_id] = job
+
+    def _launch(self):
+        if not self.jobs or len(self.operation_jobs) >= self.MAX_OPERATIONS:
+            return
+        from kvcr.types import MemoryRef
+
+        # Four GETs per PUT under load. Rotate jobs within each class.
+        urgent, loads, stores = deque(), deque(), deque()
+        for job in self.jobs.values():
+            if not job.unsent or not job.ready():
+                continue
+            if job.expedited:
+                urgent.append(job)
+            else:
+                (loads if job.kind == "load" else stores).append(job)
+        while (urgent or loads or stores) and len(
+            self.operation_jobs
+        ) < self.MAX_OPERATIONS:
+            if stores and (self._load_streak >= 4 or not (urgent or loads)):
+                job = stores.popleft()
+                self._load_streak = 0
+            else:
+                job = (urgent or loads).popleft()
+                self._load_streak += 1
+            keys = job.unsent[: self.chunk_limit]
+            refs = {
+                key: [
+                    MemoryRef(
+                        end_point_name=self.agent,
+                        label=label,
+                        element_index=job.mapping[key],
+                    )
+                    for label in self.layout.labels
+                ]
+                for key in keys
+            }
+            if job.kind == "store":
+                handle = self.client.deposit(refs, expected_layout=self.labels)
+            else:
+                # Local eviction must never silently switch to a hinted source.
+                handle = self.client.deliver(refs)
+            del job.unsent[: len(keys)]
+            if handle in self.operation_jobs:
+                raise RuntimeError("KVCR reused a live operation handle")
+            self.operation_jobs[handle] = job, set(keys)
+            self.jobs.move_to_end(job.job_id)
+
+    def _poll(self):
+        for handle, entries in self.client.poll_completed():
+            job, remaining = self.operation_jobs[handle]
+            if not remaining.issuperset(entries):
+                raise ValueError("Unknown/duplicate native completion key")
+            job.failed |= any(not item.success for item in entries.values())
+            remaining.difference_update(entries)
+            job.pending_keys.difference_update(entries)
+            if not remaining:
+                del self.operation_jobs[handle]
+        for job_id, job in list(self.jobs.items()):
+            result = job.try_result(self.hazards, self.visibility)
+            if result is not None:
+                self.completed.put(result)
+                del self.jobs[job_id]
+        # A finish can overtake a GPU job on the other queue.
+        if self.finished_requests and self.incoming.empty():
+            live = {job.request_id for job in self.jobs.values()}
+            for request in self.finished_requests - live:
+                self.client.discard_hint(request)
+            self.finished_requests.intersection_update(live)
+
+    def run(self):
+        try:
+            import torch
+
+            torch.accelerator.set_device_index(self.layout.device_index)
+            if self.visibility is None:
+                self.visibility = GPUVisibility.for_device(self.layout.device_index)
+            self.client = self._create_client()
+            with zmq.Context() as context, context.socket(zmq.ROUTER) as socket:
+                socket.linger = 0
+                # Otherwise ROUTER silently drops a reply when its queue fills.
+                socket.router_mandatory = True
+                socket.sndhwm = socket.rcvhwm = 256
+                socket.bind(metadata_endpoint(self.config, self.rank))
+                self.ready.set()
+                while (
+                    not self.stop_requested.is_set()
+                    or not self.incoming.empty()
+                    or self.jobs
+                ):
+                    self._metadata(socket)
+                    self._ingest()
+                    self._poll()
+                    self._launch()
+                    self.wakeup.wait(0.0005 if self.jobs else 0.002)
+                    self.wakeup.clear()
+        except BaseException:
+            self.error = traceback.format_exc()
+            self.ready.set()
+        finally:
+            try:
+                if self.client is not None:
+                    self.client.close()
+                    self.quiescent = True
+            except BaseException:
+                self.error = (
+                    (self.error or "") + "\nClose failed: " + traceback.format_exc()
+                )
+            if not self.quiescent:
+                _RETAINED_NONQUIESCENT_WORKERS.add(self)
+
+
+class DirectGuardWorker(OffloadingWorker):
+    def __init__(self, config, kv_caches):
+        self.config = config
+        self.rank = config.parallel.rank
+        self.layout = PackedLayout(config, kv_caches)
+        self.layout.wait_for_guard(config)
+        self.actor = DirectIOActor(config, self.layout)
+        self._active: dict[int, bool] = {}  # job ID -> synchronous load
+        self._finished = {}
+        self.actor.start()
+        if not self.actor.ready.wait(950):
+            self.actor.stop_requested.set()
+            self.actor.wakeup.set()
+            raise RuntimeError("Direct Guard initialization did not finish")
+        self._check()
+
+    def _check(self):
+        if self.actor.error:
+            raise RuntimeError("Direct Guard I/O actor failed:\n" + self.actor.error)
+        if not self.actor.is_alive() and not self.actor.stop_requested.is_set():
+            raise RuntimeError("Direct Guard I/O actor stopped unexpectedly")
+
+    def _submit(self, job_id, kind, spec, gpu_spec, expedited=False):
+        import torch
+
+        self._check()
+        if job_id in self._active or job_id in self._finished:
+            raise ValueError("Duplicate direct GPU job ID")
+        mapping = self.layout.map_indices(spec.keys, gpu_spec)
+        if kind == "load" and len(set(mapping.values())) != len(mapping):
+            raise ValueError("Duplicate GPU destination in Direct load")
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(self.layout.device_index))
+        job = IOJob(
+            job_id,
+            kind,
+            spec.request_id,
+            mapping,
+            ready,
+            self.layout.page_bytes,
+            expedited=expedited,
+        )
+        self.actor.incoming.put(job, timeout=5)
+        self._active[job_id] = expedited
+        self.actor.wakeup.set()
+
+    def submit_store(self, job_id, src_spec, dst_spec):
+        self._submit(job_id, "store", dst_spec, src_spec)
+        return True
+
+    def submit_load(self, job_id, src_spec, dst_spec, expedited=False):
+        self._submit(job_id, "load", src_spec, dst_spec, expedited)
+        return True
+
+    def _collect(self, timeout=0):
+        try:
+            result = self.actor.completed.get(timeout=timeout)
+        except queue.Empty:
+            return False
+        # A synchronous job runs in this step. Reporting failure in
+        # get_finished() would let the model consume an unfilled page.
+        if self._active.pop(result.job_id) and not result.success:
+            raise RuntimeError(f"Guard synchronous load {result.job_id} failed")
+        self._finished[result.job_id] = result
+        return True
+
+    def get_finished(self):
+        self._check()
+        while self._collect():
+            pass
+        results, self._finished = self._finished, {}
+        return list(results.values())
+
+    def wait(self, job_ids):
+        deadline = time.monotonic() + 600
+        while not self._active.keys().isdisjoint(job_ids):
+            self._check()
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    "GPU reuse fence still waits for direct KVCR completion"
+                )
+            self._collect(timeout=0.1)
+
+    def shutdown(self):
+        self.actor.stop_requested.set()
+        self.actor.wakeup.set()
+        self.actor.join(120)
+        if self.actor.is_alive() or not self.actor.quiescent:
+            _RETAINED_NONQUIESCENT_WORKERS.add(self.actor)
+            raise RuntimeError(
+                "Direct Guard retains GPU buffers until native quiescence"
+            )
+        self._check()

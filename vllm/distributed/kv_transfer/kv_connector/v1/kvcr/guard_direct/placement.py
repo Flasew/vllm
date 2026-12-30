@@ -8,6 +8,12 @@ GIB = 1 << 30
 MAX_HOST_GIB = 640
 PACKED_BLOCK_TOKENS = 64
 INSTANCE_MODE = "DIRECT_INSTANCE_HOST" in os.environ
+DIRECT_TRANSPORT = dict(
+    UCX_TLS="rc,cuda_copy",
+    UCX_MAX_RMA_RAILS="1",
+    NIXL_UCX_SGL_ENABLE="1",
+    KVCR_NVTX_LEVEL="off",
+)
 
 
 def size(value):
