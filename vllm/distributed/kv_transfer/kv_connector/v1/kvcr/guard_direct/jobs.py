@@ -4,6 +4,7 @@
 """A native completion alone does not release GPU pages for reuse."""
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 from vllm.v1.kv_offload.base import TransferResult
@@ -54,9 +55,12 @@ class IOJob:
     mapping: dict
     ready_event: object
     page_bytes: int
+    full_mapping: dict | None = None
     submitted: float = field(default_factory=time.monotonic)
     expedited: bool = False
     failed: bool = False
+    stripes: deque[dict] = field(default_factory=deque)
+    exchanges: list = field(default_factory=list)
 
     def __post_init__(self):
         self.pending_keys = set(self.mapping)
@@ -68,11 +72,16 @@ class IOJob:
         return self.ready_event is None
 
     def try_result(self, hazards, visibility):
-        if self.pending_keys or hazards.blocks(self.mapping.values()):
+        if self.pending_keys or self.stripes:
             return None
-        if self.kind == "load":
+        rows = self.full_mapping or self.mapping
+        if hazards.blocks(rows.values()) or any(not f.done() for f in self.exchanges):
+            return None
+        if self.full_mapping is None and self.kind == "load":
             visibility.complete_reads()
-        if self.failed:
+        # Read every future so one failed rank cannot mask a transport exception.
+        outcomes = [f.result() for f in self.exchanges]
+        if self.failed or not all(outcomes):
             return TransferResult(self.job_id, False)
         return TransferResult(
             self.job_id,
