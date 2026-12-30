@@ -5,6 +5,7 @@
 
 import importlib.util
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,11 +14,16 @@ import pytest
 import zmq
 
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
+    connector,
     metadata,
     placement,
+    spec,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.layout import (
     PackedLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.manager import (
+    DirectGuardManager,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata import (
     LOCAL,
@@ -29,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata imp
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.worker import (
     DirectIOActor,
 )
+from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -36,6 +43,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
     CopyRun,
     GPULoadStoreSpec,
+    LookupResult,
+    ReqContext,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
@@ -188,6 +197,65 @@ def test_replica_quorum_and_withdrawal(clients):
             assert merged.events == ([event] if published else [])
 
 
+def test_recovery_precedes_live_inventory_from_earlier_ranks(clients):
+    cfg = replace(_config(single=False), enable_kv_cache_events=True)
+    cfg.extra_config.update(direct_persistent=True, metadata_inventory_gate=True)
+    manager = DirectGuardManager(cfg)
+    try:
+        manager.on_schedule_end(None)
+        added, removed, unchanged = KEYS[:3]
+        for rank, c in enumerate(clients):
+            keys = [removed, unchanged] if rank == 0 else list(KEYS[:3])
+            events = [dict(recovered=True, tier="LOCAL_G2", removed=False, keys=keys)]
+            if rank == 0:
+                events.extend(
+                    [
+                        dict(tier="LOCAL_G2", removed=False, keys=[added]),
+                        dict(tier="LOCAL_G2", removed=True, keys=[removed]),
+                    ]
+                )
+            c.drain.return_value = [Response(0, events=events)]
+        manager._drain()
+        assert manager._local_ready == {added, unchanged}
+        assert [(e.keys, e.removed) for e in manager.take_events()] == [
+            ([added], False),
+            ([removed], True),
+        ]
+    finally:
+        manager.shutdown()
+
+
+def test_incomplete_recovery_queries_workers_and_honors_eviction(clients):
+    cfg = _config(single=False)
+    cfg.extra_config.update(direct_persistent=True, metadata_inventory_gate=True)
+    manager = DirectGuardManager(cfg)
+    ctx = ReqContext("restart")
+    try:
+        key = KEYS[0]
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        for rank, c in enumerate(clients):
+            keys = None if rank == 2 else [key]
+            event = dict(recovered=True, tier="LOCAL_G2", removed=False, keys=keys)
+            c.drain.side_effect = [[Response(0, events=[event])], []]
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+        for c in clients:
+            c.drain.side_effect = [[], [Response(1), Response(2, statuses=[LOCAL])]]
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, ctx) == LookupResult.HIT
+        evicted = dict(tier="LOCAL_G2", removed=True, keys=[key])
+        for rank, c in enumerate(clients):
+            c.drain.side_effect = [
+                [],
+                [Response(3, events=[evicted] if rank == 2 else [])],
+            ]
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+    finally:
+        manager.shutdown()
+
+
 def test_layout_rejects_wrong_address(monkeypatch):
     monkeypatch.setenv("DIRECT_TP_SIZE", "4")
     sizes = (41984, 8448)
@@ -213,6 +281,134 @@ def test_layout_rejects_wrong_address(monkeypatch):
     pointers.ptrs[-1] += 1
     with pytest.raises(ValueError, match="span different blocks"):
         layout.map_indices(keys, pointers)
+
+
+@pytest.fixture
+def client():
+    transport = Mock()
+    transport.request.side_effect = iter(range(12))
+    transport.drain.return_value = []
+    return transport
+
+
+@pytest.mark.parametrize("after_idle", [False, True])
+def test_lookup_processes_replies_at_schedule_end(client, after_idle):
+    config = _config()
+    config.extra_config.update(
+        metadata_inventory_gate=True, metadata_max_keys_per_request=1
+    )
+    manager = DirectGuardManager(config, client=client)
+    client.remote = after_idle
+    context = ReqContext("waiting")
+    key = KEYS[0]
+    try:
+        if after_idle:
+            manager.on_schedule_end(None)
+            assert not manager.has_pending_work()
+            # A standalone prefetch finished after the last poll.
+            events = [dict(tier="LOCAL_G2", keys=[key], removed=False)]
+        else:
+            manager._local_ready.add(key)
+            events = []
+        assert manager.lookup(key, context) == LookupResult.RETRY
+        assert manager.lookup(KEYS[1], context) == LookupResult.MISS
+        manager.on_schedule_end(None)
+        [rid] = manager._queries
+        client.drain.reset_mock()
+        client.drain.side_effect = [
+            [Response(rid, statuses=[LOCAL], events=events)],
+            [],
+        ]
+        assert manager.lookup(key, context) == LookupResult.RETRY
+        client.drain.assert_not_called()
+        manager.on_schedule_end(None)
+        assert manager.lookup(key, context) == LookupResult.HIT
+        expected = LookupResult.RETRY if after_idle else LookupResult.MISS
+        assert manager.lookup(KEYS[1], ReqContext("next")) == expected
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_prefetch_after_another_request_starts(monkeypatch, clients, sharded):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    config = _config(single=not sharded, rank_local=sharded)
+    config.extra_config["metadata_inventory_gate"] = True
+    manager = DirectGuardManager(config)
+    ctx = ReqContext("second")
+    try:
+        # The first request keeps the scheduler active. Its outstanding poll
+        # predates a standalone prefetch that has completed on every worker.
+        manager.on_new_request(ReqContext("first"))
+        manager.on_schedule_end(None)
+        manager.on_new_request(ctx)
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        for i, client in enumerate(clients):
+            query = _sent(client)[1]
+            event = dict(tier="LOCAL_G2", keys=query.keys, removed=False)
+            events = [event] if query.keys else []
+            reply = Response(query.id, [LOCAL] * len(query.keys), events)
+            # Rank zero replies a step later than the other ranks.
+            client.drain.side_effect = (
+                [[Response(0)], [], [reply], []]
+                if i == 0
+                else [[Response(0), reply], [], [], []]
+            )
+        manager.on_schedule_end(None)
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.HIT
+        assert manager.lookup(KEYS[1], ctx) == LookupResult.MISS
+    finally:
+        manager.shutdown()
+
+
+def test_repeated_stores_keep_source_order_and_post_failure_barrier(client):
+    from vllm.v1.kv_offload.base import StoreTrigger
+
+    config = _config()
+    config.extra_config.update(metadata_inventory_gate=True, enable_telemetry=True)
+    manager = DirectGuardManager(config, client=client)
+    context = ReqContext("repeated")
+    trigger = StoreTrigger.ON_COMPUTE
+    try:
+        manager.on_new_request(context)
+        manager._local_ready.update(KEYS[::2])
+        output = manager.prepare_store(KEYS, context, trigger=trigger)
+        assert output.keys_to_store == list(KEYS)
+        assert output.store_spec.keys == KEYS
+        other = ReqContext("overlapping")
+        manager.on_new_request(other)
+        second = manager.prepare_store(KEYS, other, trigger=trigger)
+        assert second.keys_to_store == list(KEYS)
+        assert second.store_spec.request_id == other.req_id
+        manager.complete_store(KEYS, other, trigger=trigger)
+        assert not manager._post_store_poll
+        manager.on_schedule_end(None)
+        old_poll = manager._poll_id
+        manager.complete_store(KEYS, context, trigger=trigger, success=False)
+        assert manager.has_pending_work()
+        client.drain.side_effect = [[Response(id=old_poll)], []]
+        manager.on_schedule_end(None)
+        assert manager.has_pending_work()
+        poll = manager._poll_id
+        assert poll is not None and poll != old_poll
+        removal = {"tier": "LOCAL_G2", "keys": [KEYS[0]], "removed": True}
+        client.drain.side_effect = [[Response(id=poll, events=[removal])], []]
+        manager.on_schedule_end(None)
+        assert not manager.has_pending_work()
+        assert KEYS[0] not in manager._local_ready
+        # A post-store poll cannot rule out a subsequent standalone prefetch.
+        assert manager.lookup(KEYS[0], context) == LookupResult.RETRY
+        client.drain.side_effect = None
+        manager.on_schedule_end(None)
+        [query] = manager._queries
+        client.drain.side_effect = [[Response(query, statuses=[MISS])], []]
+        manager.on_schedule_end(None)
+        assert manager.lookup(KEYS[0], context) == LookupResult.MISS
+    finally:
+        manager.shutdown()
 
 
 def test_gpu_job_releases_after_completion_and_quiescence():
@@ -326,6 +522,180 @@ def test_replicated_lookup_returns_original_order_with_empty_owner(quorum, clien
     ]
     [merged] = quorum.drain()
     assert merged.statuses == [wait, hit, miss, hit]
+
+
+@pytest.mark.parametrize("expedited", [False, True])
+def test_load_failure_before_forward(monkeypatch, expedited, actor):
+
+    import torch
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import worker
+    from vllm.v1.kv_offload.base import TransferResult
+
+    # Replace the GPU and I/O boundary, exercise real submission and completion.
+    layout = Mock(page_bytes=4096, device_index=0)
+    io = Mock(
+        single=False, error=None, incoming=actor.incoming, completed=actor.completed
+    )
+    monkeypatch.setattr(worker, "PackedLayout", lambda *_: layout)
+    monkeypatch.setattr(worker, "DirectIOActor", lambda *_: io)
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: None)
+    client = worker.DirectGuardWorker(_config(single=False), None)
+    if expedited:
+        # A full scheduler step must not block the next synchronous submission.
+        for job in range(256):
+            layout.map_indices.return_value = {KEYS[1]: 10 + job}
+            client.submit_load(10 + job, spec.DirectSpec(KEYS[1:2], "s"), None)
+    layout.map_indices.return_value = {KEYS[0]: 1}
+    client.submit_load(5, spec.DirectSpec(KEYS[:1], "r"), None, expedited=expedited)
+    if expedited:
+        actor.chunk_limit = 1
+        layout.map_indices.return_value = {KEYS[2]: 3, KEYS[3]: 4}
+        client.submit_load(6, spec.DirectSpec(KEYS[2:], "t"), None, expedited=True)
+    actor.client.deliver.side_effect = range(actor.MAX_OPERATIONS)
+    actor._ingest()
+    actor._launch()
+    assert list(actor.client.deliver.call_args_list[0].args[0]) == [KEYS[0]]
+    if expedited:
+        # An urgent load keeps its place until the last chunk is submitted.
+        assert [actor.operation_jobs[i][0].job_id for i in range(3)] == [5, 6, 6]
+    else:
+        with monkeypatch.context() as late:
+            late.setattr(worker.time, "monotonic", lambda: float("inf"))
+            with pytest.raises(TimeoutError):
+                client.get_finished()
+        assert 5 in client._active  # A timeout cannot release GPU memory.
+    io.completed.put(TransferResult(5, False))
+    if expedited:
+        with pytest.raises(RuntimeError, match="synchronous load"):
+            client.wait({5})
+    else:
+        client.wait({5})
+        assert client.get_finished() == [TransferResult(5, False)]
+
+
+def test_live_gpu_registrations_reject_cache_release():
+    cls = connector.KVCRDirectGuardConnector
+    adapter = cls.__new__(cls)
+    assert adapter.reset_cache() is False
+    assert not cls.supports_sleep_mode(None)
+    with pytest.raises(RuntimeError, match="registered"):
+        adapter.unregister_kv_caches()
+
+
+def test_isolated_lookups_ignore_router_hints(clients):
+    cfg = _config()
+    del cfg.extra_config["direct_rank_ports"]
+    manager = DirectGuardManager(cfg)
+    ctx = ReqContext("r", kv_hints=KvHintsEnvelope("0.1", "m", []))
+    manager.on_new_request(ctx)
+    assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+    manager.on_schedule_end(None)
+    requests = [msg for client in clients for msg in _sent(client)]
+    assert [msg.kind for msg in requests if msg.kind != "poll"] == ["query"]
+
+
+@pytest.mark.parametrize(
+    "status, result", [(LOCAL, LookupResult.HIT), (MISS, LookupResult.MISS)]
+)
+def test_waiting_request_rechecks_expired_hits(client, status, result):
+    now = 0.0
+    manager = DirectGuardManager(_config(), client=client, clock=lambda: now)
+    ctx = ReqContext("waiting")
+    for delay, reply in [(0.0, LOCAL), (6.0, LOCAL), (53.0, status)]:
+        now += delay
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        client.drain.side_effect = None
+        manager.on_schedule_end(None)
+        [qid] = manager._queries
+        client.drain.side_effect = [[Response(qid, statuses=[reply])], []]
+        manager.on_schedule_end(None)
+    assert manager.lookup(KEYS[0], ctx) == result
+
+
+@pytest.mark.parametrize("late_reply", [True, False])
+def test_stale_queries_eventually_allow_recomputation(client, late_reply):
+    cfg = _config(single=False)
+    cfg.extra_config["metadata_status_ttl_ms"] = 1
+    now = 0.0
+    manager = DirectGuardManager(cfg, client=client, clock=lambda: now)
+    ctx = ReqContext("r")
+    for _ in range(2 if late_reply else 9):
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        client.drain.side_effect = None
+        manager.on_schedule_end(None)
+        [query] = manager._queries
+        if late_reply:
+            now += 0.005
+        client.drain.side_effect = [[Response(query, statuses=[LOCAL])], []]
+        manager.on_schedule_end(None)
+        now += 0.005
+    assert manager.lookup(KEYS[0], ctx) == LookupResult.MISS
+
+
+@pytest.mark.parametrize("republish", [False, True])
+def test_eviction_only_invalidates_overlapping_requests(client, republish):
+    cfg = _config(single=republish)
+    cfg.extra_config["metadata_inventory_gate"] = republish
+    manager = DirectGuardManager(cfg, client=client)
+    a, b = ReqContext("a"), ReqContext("b")
+    manager.on_schedule_end(None)
+    assert manager.lookup(KEYS[0], a) == LookupResult.RETRY
+    assert manager.lookup(KEYS[1], b) == LookupResult.RETRY
+    manager.on_schedule_end(None)
+    event = dict(keys=[KEYS[0]], tier="LOCAL_G2", removed=True)
+    events = [event, dict(event, removed=False)] if republish else [event]
+    client.drain.side_effect = [
+        [
+            Response(0, events=events),
+            Response(1, statuses=[LOCAL]),
+            Response(2, statuses=[LOCAL]),
+        ],
+        [],
+    ]
+    manager.on_schedule_end(None)
+    assert manager.lookup(KEYS[0], a) == LookupResult.RETRY
+    assert manager.lookup(KEYS[1], b) == LookupResult.HIT
+
+
+def test_event_metadata_waits_for_the_last_overlapping_write(client):
+    cfg = replace(_config(), enable_kv_cache_events=True)
+    cfg.extra_config["self_describing_kv_events"] = True
+    m = DirectGuardManager(cfg, client=client)
+    ctx = ReqContext("r")
+    for _ in range(2):
+        m.prepare_store(KEYS, ctx, trigger=None)
+    for i in range(2):
+        m.complete_store(KEYS, ctx, trigger=None, success=False)
+        m.on_schedule_end(None)
+        assert not list(m.take_events())
+        client.drain.return_value = [Response(m._poll_id)]
+        m._drain()
+        client.drain.return_value = []
+        if not i:
+            assert not list(m.take_events())
+    [cleanup] = m.take_events()
+    assert cleanup.metadata_only and cleanup.removed and set(cleanup.keys) == set(KEYS)
+
+
+def test_completed_prefetch_reopens_a_cached_miss(client):
+    config = _config(single=False)
+    config.extra_config["metadata_query_batch_keys"] = 1
+    manager = DirectGuardManager(config, client=client)
+    ctx = ReqContext("pending")
+    assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+    assert manager.lookup(KEYS[1], ctx) == LookupResult.RETRY
+    manager.on_schedule_end(None)
+    client.drain.side_effect = [[Response(0, statuses=[MISS])], []]
+    manager.on_schedule_end(None)
+    assert manager.lookup(KEYS[0], ctx) == LookupResult.MISS
+    assert not manager.has_pending_work()  # No speculative suffix after a miss.
+    event = dict(keys=[KEYS[0]], tier="LOCAL_G2", removed=False)
+    client.drain.side_effect = [[Response(1, events=[event])], []]
+    manager.on_schedule_end(None)
+    # A publication authorizes another exact query, never a hit on its own.
+    assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
 
 
 def test_invalid_native_hit_tier_is_rejected(actor):
