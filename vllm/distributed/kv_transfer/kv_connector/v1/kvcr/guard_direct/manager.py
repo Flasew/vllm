@@ -21,13 +21,15 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from .metadata import LOCAL, MISS, RankQuorum
+from .metadata import LOCAL, MISS, PENDING, REMOTE, RankQuorum
 from .spec import DirectSpec
 
 
 @dataclass(slots=True)
 class _RequestState:
     read_local: bool
+    peer: str | None = None
+    peer_hits: set[bytes] = field(default_factory=set)
     hits: set[bytes] = field(default_factory=set)
     misses: set = field(default_factory=set)
     queued: dict = field(default_factory=dict)
@@ -44,7 +46,7 @@ class _RequestState:
     gate_misses: bool = False
 
     def expire(self, keys):
-        # Retry late worker replies only once.
+        # Retry late worker replies and expired peer confirmations only once.
         if self.retried_expiry:
             self.misses.update(keys)
         else:
@@ -127,6 +129,8 @@ class DirectGuardManager(OffloadingManager):
         state = _RequestState(tiers.allows(Medium.CPU, Locality.LOCAL))
         if req_context.kv_hints is not None and self._client.remote:
             hint = msgspec.to_builtins(req_context.kv_hints)
+            if tiers.allows(Medium.CPU, Locality.REMOTE):
+                state.peer = "allow" if state.read_local else "only"
             # A cancelled job may still drain after vLLM reuses its ID.
             state.hint_id = f"direct-{uuid4().hex}"
             state.pending_hint = hint
@@ -138,8 +142,11 @@ class DirectGuardManager(OffloadingManager):
     def _expire_observations(self, state):
         if state.hits and self._clock() >= state.observations_expire_at:
             expired, state.hits = state.hits, set()
-            # A timely answer can age out while waiting for a slot.
-            if state.hit_retries_left:
+            # A hinted request can still hit entirely in local memory.
+            if state.peer_hits:
+                state.peer_hits.clear()
+                state.expire(expired)
+            elif state.hit_retries_left:
                 state.hit_retries_left -= 1
                 state.forget_unused(expired)
             else:
@@ -148,7 +155,11 @@ class DirectGuardManager(OffloadingManager):
     def lookup(self, key, req_context):
         state = self._state(req_context)
         self._expire_observations(state)
-        if state.load_failed or not state.read_local or key in state.misses:
+        if (
+            state.load_failed
+            or key in state.misses
+            or not (state.read_local or state.peer)
+        ):
             return LookupResult.MISS
         if self._initial_inventory:
             return LookupResult.RETRY
@@ -172,7 +183,11 @@ class DirectGuardManager(OffloadingManager):
         if state and not state.load_failed:
             self._expire_observations(state)
             if key in state.hits:
-                return CacheHitSource.HOST
+                return (
+                    CacheHitSource.P2P
+                    if key in state.peer_hits
+                    else CacheHitSource.HOST
+                )
         return CacheHitSource.EXTERNAL_UNSPECIFIED
 
     def mark_load_failure(self, request_id):
@@ -180,6 +195,7 @@ class DirectGuardManager(OffloadingManager):
         if state:
             state.load_failed = True
             state.hits.clear()
+            state.peer_hits.clear()
             state.misses.clear()
             state.queued.clear()
             state.known.intersection_update(state.inflight | state.touched.keys())
@@ -248,6 +264,8 @@ class DirectGuardManager(OffloadingManager):
             state.forget_unused(keys)
             return
         rows = response.statuses  # RankQuorum validated each worker's reply.
+        if response.peer_expiry is not None and REMOTE in rows:
+            deadline = min(deadline, response.peer_expiry)
         if self._clock() >= deadline:
             state.expire(keys)
             return
@@ -256,7 +274,7 @@ class DirectGuardManager(OffloadingManager):
         if state.hits:
             deadline = min(deadline, state.observations_expire_at)
         state.observations_expire_at = deadline
-        if rows.count(LOCAL) == len(keys):
+        if state.read_local and rows.count(LOCAL) == len(keys):
             state.hits.update(keys)
             return
         if rows.count(MISS) == len(keys):
@@ -264,22 +282,28 @@ class DirectGuardManager(OffloadingManager):
             state.hits.difference_update(keys)
             return
         for key, status in zip(keys, rows, strict=True):
-            if status == MISS:
+            if status == LOCAL and state.read_local:
+                state.hits.add(key)
+            elif status == REMOTE and state.peer:
+                state.hits.add(key)
+                state.peer_hits.add(key)
+            elif status != PENDING:
                 state.misses.add(key)
                 state.hits.discard(key)
-            elif status == LOCAL:
-                state.hits.add(key)
         state.forget_unused(keys)
 
     def _inventory_event(self, event):
         keys, removed = event["keys"], event["removed"]
-        if self._inventory_gate:
+        partial = event.get("partial")
+        if self._inventory_gate and not partial:
             if removed:
                 self._local_ready.difference_update(keys)
             else:
                 self._local_ready.update(keys)
         changed = set(keys)
         for state in self._requests.values():
+            if partial and not state.peer:
+                continue
             if removed and not state.inflight.isdisjoint(changed):
                 state.epoch += 1
             # A publication invalidates a miss. Only a new query grants a hit.
@@ -288,8 +312,13 @@ class DirectGuardManager(OffloadingManager):
                 continue
             expired = cached & changed
             cached.difference_update(expired)
+            state.peer_hits.difference_update(expired)
             state.forget_unused(expired)
-        if self.config.enable_kv_cache_events and not event.get("recovered"):
+        if (
+            not partial
+            and self.config.enable_kv_cache_events
+            and not event.get("recovered")
+        ):
             self._events.append(
                 OffloadingEvent(
                     keys, Medium.CPU, removed, ownership="kvcr", removal_expected=True
@@ -328,7 +357,7 @@ class DirectGuardManager(OffloadingManager):
         if state.queued:
             keys = tuple(state.queued)
             deadline = self._clock() + self._status_ttl
-            qid = self._client.request("query", native, keys)
+            qid = self._client.request("query", native, keys, peer=state.peer)
             self._queries[qid] = (rid, state, keys, state.epoch, deadline)
             state.inflight.update(keys)
             state.queued.clear()

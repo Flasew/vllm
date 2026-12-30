@@ -24,6 +24,7 @@ from .metadata import (
     LOCAL,
     MISS,
     PENDING,
+    REMOTE,
     MessageID,
     Request,
     Response,
@@ -35,7 +36,7 @@ from .placement import DIRECT_TRANSPORT, owner, rank_devices, router_hash, strip
 _RETAINED_NONQUIESCENT_WORKERS = set()
 
 
-def encode_rows(rows):
+def encode_rows(rows, candidates=None):
     """Validate native status/tier pairs before putting them on the wire."""
     from kvcr.types import CacheTier, QueryStatus
 
@@ -57,6 +58,13 @@ def encode_rows(rows):
         elif status is miss and tier is None:
             result.append(MISS)
         elif status is QueryStatus.FETCHING and tier is local:
+            result.append(PENDING)
+        elif (
+            candidates is not None
+            and status is QueryStatus.FETCHABLE
+            and tier is CacheTier.REMOTE_G2
+        ):
+            candidates.append(len(result))
             result.append(PENDING)
         else:
             raise ValueError("Invalid Guard query status or tier")
@@ -126,6 +134,9 @@ class DirectIOActor(threading.Thread):
         self.finished_requests = set()
         self.jobs = OrderedDict()
         self.operation_jobs = {}
+        self.probes = {}
+        self.peer_reads = {}
+        self.peer_ttl = extra.get("metadata_status_ttl_ms", 5000) / 1000
         self.load_order = deque()
         self._load_streak = 0
 
@@ -198,14 +209,53 @@ class DirectIOActor(threading.Thread):
                 )
         return client
 
-    def _query(self, request, keys, reply):
-        statuses = self.client.query(keys, None)
-        reply.statuses = encode_rows(statuses)
+    def _query(self, request, keys, reply, peer=None):
+        if not peer:
+            reply.statuses = encode_rows(self.client.query(keys, None))
+            return
+        # FETCHABLE only reflects a hint. Probe the actual rank and layout
+        # asynchronously, so a silent peer cannot stall other scheduler IPC.
+        candidates = []
+        rows = self.client.query(keys, request)
+        statuses = reply.statuses = encode_rows(rows, candidates)
+        if reads := self.peer_reads.get(request):
+            # A prefetch can make a previously probed page local between retries.
+            for key, status in zip(keys, statuses, strict=True):
+                if status == LOCAL:
+                    reads.pop(key, None)
+        if peer == "only":
+            statuses[:] = [MISS] * len(statuses)
+        if not candidates:
+            return
+        reads = self.peer_reads.setdefault(request, {})
+        now = time.monotonic()
+        deadline = now + self.peer_ttl
+        pending = []
+        for i in candidates:
+            key = keys[i]
+            status, expires = reads.get(key, (None, deadline))
+            if now >= expires and status != REMOTE:
+                statuses[i] = MISS
+            elif status is not None and now < expires:
+                statuses[i] = status
+                if status == REMOTE:
+                    reply.peer_expiry = min(reply.peer_expiry or expires, expires)
+            elif len(self.probes) >= self.MAX_OPERATIONS:
+                # Retry short bursts of backpressure without extending the wait.
+                reads[key] = None, expires if status is None else deadline
+                statuses[i] = PENDING
+            else:
+                pending.append(key)
+                statuses[i] = PENDING
+                reads[key] = PENDING, deadline
+        if pending:
+            handle = self.client.probe(pending, request, expected_layout=self.labels)
+            self.probes[handle] = request, pending, deadline
 
     def _dispatch(self, message: Request, response: Response):
         request, keys = message.request_id, message.keys
         if message.kind == "query":
-            self._query(request, keys, response)
+            self._query(request, keys, response, message.peer)
         elif message.kind == "hint":
             from kvcr.hints.dispatcher import decode_hint_envelope
 
@@ -259,12 +309,39 @@ class DirectIOActor(threading.Thread):
         # Prioritize urgent loads in this snapshot. Later arrivals wait one pass.
         for _ in range(self.incoming.qsize()):
             job = self.incoming.get_nowait()
+            if job.kind == "load" and (reads := self.peer_reads.get(job.request_id)):
+                # Group sources before chunking to avoid one remote read per
+                # chunk when local rows fill all but one slot.
+                job.unsent.sort(key=reads.__contains__, reverse=True)
             self.jobs[job.job_id] = job
             if job.full_mapping is not None:
                 self.load_order.append(job)
                 job.stripes.extend(
                     stripes(job.full_mapping, self.stripe_limit, self.layout.tp_size)
                 )
+
+    def _peer_batch(self, job, keys, reads):
+        # A request ID enables remote delivery for the whole batch. Keep
+        # local rows separate even if an eviction races the load.
+        from kvcr.types import CacheTier, QueryStatus
+
+        now = time.monotonic()
+        remote = []
+        for key in keys:
+            entry = reads.get(key)
+            if entry is None:
+                break
+            if entry[0] != REMOTE or now >= entry[1]:
+                return [], None
+            remote.append(key)
+        if not remote:
+            return keys, None
+        # A failed hint can change KVCR's selected route. Recheck the local
+        # metadata before submission, without another round trip to the peer.
+        rows = self.client.query(remote, job.request_id)
+        if rows.count((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)) != len(remote):
+            return [], None
+        return remote, job.request_id
 
     def _launch(self):
         if not self.jobs or len(self.operation_jobs) >= self.MAX_OPERATIONS:
@@ -293,6 +370,15 @@ class DirectIOActor(threading.Thread):
                 self.stripe_limit if job.full_mapping is not None else self.chunk_limit
             )
             keys = job.unsent[:limit]
+            source = None
+            if job.kind == "load" and (reads := self.peer_reads.get(job.request_id)):
+                keys, source = self._peer_batch(job, keys, reads)
+                if not keys:
+                    # Earlier submissions still own their destinations.
+                    job.failed = True
+                    job.pending_keys.difference_update(job.unsent)
+                    job.unsent.clear()
+                    continue
             refs = MemoryRefBatch(
                 end_point_name=self.agent,
                 keys=keys,
@@ -302,8 +388,7 @@ class DirectIOActor(threading.Thread):
             if job.kind == "store":
                 handle = self.client.deposit(refs, expected_layout=self.labels)
             else:
-                # Local eviction must never silently switch to a hinted source.
-                handle = self.client.deliver(refs)
+                handle = self.client.deliver(refs, request_id=source)
             del job.unsent[: len(keys)]
             if handle in self.operation_jobs:
                 raise RuntimeError("KVCR reused a live operation handle")
@@ -341,6 +426,17 @@ class DirectIOActor(threading.Thread):
 
     def _poll(self):
         for handle, entries in self.client.poll_completed():
+            if handle in self.probes:
+                request, keys, deadline = self.probes.pop(handle)
+                reads = self.peer_reads.get(request)
+                if reads is not None:
+                    timely = time.monotonic() < deadline
+                    for key in keys:
+                        if reads.get(key) != (PENDING, deadline):
+                            continue
+                        ok = timely and key in entries and entries[key].success
+                        reads[key] = REMOTE if ok else MISS, deadline
+                continue
             job, remaining = self.operation_jobs[handle]
             if not remaining.issuperset(entries):
                 raise ValueError("Unknown/duplicate native completion key")
@@ -360,6 +456,7 @@ class DirectIOActor(threading.Thread):
             live = {job.request_id for job in self.jobs.values()}
             for request in self.finished_requests - live:
                 self.client.discard_hint(request)
+                self.peer_reads.pop(request, None)
             self.finished_requests.intersection_update(live)
 
     def run(self):

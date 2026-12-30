@@ -18,17 +18,19 @@ class MessageID(msgspec.Struct):
     id: int
 
 
-class Request(MessageID):
+class Request(MessageID, omit_defaults=True):
     kind: Literal["query", "hint", "finish", "touch", "poll"]
     request_id: str = ""
     keys: list[bytes] = []
     hint: Any = None
+    peer: Literal["allow", "only"] | None = None
 
 
-class Response(MessageID):
+class Response(MessageID, omit_defaults=True):
     statuses: list[int] = []
     events: list[dict[str, Any]] = []
     error: str | None = None
+    peer_expiry: float | None = None
 
 
 def metadata_endpoint(config, rank) -> str:
@@ -76,9 +78,9 @@ class MetadataClient:
         self.outbox.clear()
 
 
-# Private worker IPC. The minimum local status is the TP-wide result.
-MISS, PENDING, LOCAL = range(3)
-_ALLOWED = frozenset((MISS, PENDING, LOCAL))
+# A missing or pending slice blocks a hit. A single peer slice makes it P2P.
+MISS, PENDING, REMOTE, LOCAL = range(4)
+_ALLOWED = frozenset((MISS, PENDING, REMOTE, LOCAL))
 
 
 def query_rows(reply, count):
@@ -120,17 +122,20 @@ class RankQuorum:
         self.owners = {}
         self.full_mask = (1 << width) - 1
         self.inventory_complete = True
+        self.peer_requests = set()
 
     def _valid_key(self, key):
         return isinstance(key, bytes) and len(key) > 4 and key[-4:] in self.groups
 
-    def request(self, kind, request_id="", keys=(), hint=None):
+    def request(self, kind, request_id="", keys=(), hint=None, *, peer=None):
         if not self.clients:
             raise RuntimeError("metadata client is closed")
         if len(self.pending) >= self.max_pending:
             raise BufferError("TP metadata window is full")
         if (kind == "hint") != (hint is not None):
             raise ValueError("Expected a hint only on a Guard hint request")
+        if peer and (not self.remote or kind != "query" or not request_id):
+            raise ValueError("Peer lookup requires a routed request")
         seq = self.sequence
         order = bytearray()
         clients = self.clients
@@ -160,7 +165,7 @@ class RankQuorum:
                     order.append(rank)
             frames = [
                 msgspec.msgpack.encode(
-                    Request(seq, kind, request_id, part)
+                    Request(seq, kind, request_id, part, peer=peer)
                     if part or kind == "finish"
                     else Request(seq, "poll")
                 )
@@ -168,10 +173,16 @@ class RankQuorum:
             ]
         else:
             # Shared rank-local keys need one encoding, even at TP > 1.
-            frame = msgspec.msgpack.encode(Request(seq, kind, request_id, list(keys)))
+            frame = msgspec.msgpack.encode(
+                Request(seq, kind, request_id, list(keys), peer=peer)
+            )
             frames = [frame] * len(clients)
         for client, frame in zip(clients, frames, strict=True):
             client.outbox.append(frame)
+        if peer:
+            self.peer_requests.add(request_id)
+        elif kind == "finish":
+            self.peer_requests.discard(request_id)
         self.sequence += 1
         count = len(keys) if kind == "query" else 0
         self.pending[seq] = [None] * len(clients), order, count
@@ -208,6 +219,10 @@ class RankQuorum:
                     (old == self.full_mask) != (new == self.full_mask)
                 ):
                     changes.append(key)
+            # A mixed hit can depend on just one local slice. Invalidate
+            # request observations without publishing a partial block.
+            if self.peer_requests and len(changes) != len(keys):
+                yield {**event, "partial": True}
             if changes:
                 yield {**event, "keys": changes}
 
@@ -233,6 +248,10 @@ class RankQuorum:
                     else:
                         result.events.extend(self._events(rank, [snapshot]))
         for rank, r in enumerate(replies):
+            if r.peer_expiry is not None:
+                result.peer_expiry = min(
+                    result.peer_expiry or r.peer_expiry, r.peer_expiry
+                )
             result.events.extend(self._events(rank, r.events))
         if self.single:
             streams = [iter(rows) for rows in streams]

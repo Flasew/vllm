@@ -154,17 +154,24 @@ A hit requires all pieces of a block. If a load fails, vLLM recomputes it.
 - `kv.move` also requests source eviction after the transfer succeeds.
 - `kv.no_retain` changes retention advice for future optional deposits.
 - `kv.invalidate` withdraws eligible blocks at the receiver.
-- `kv_transfer_params["kv_load_tiers"]` filters reads. Prefetched pages
-  are local CPU hits. An empty matcher list disables external reads.
+- `kv_transfer_params["kv_load_tiers"]` filters the selected source. Prefetched
+  pages are local CPU hits. A remote-only filter skips a local hit even
+  when a peer also has the page. An empty list disables external reads.
 
-For on-demand peer reads with `kv.fetch` and `kv.evict_on_fetch`, use
-the experimental peer-confirmation extension on both sides. This connector
-forwards hints but only admits a block after Guard confirms it locally.
+For on-demand reads, attach `kv.fetch` or `kv.evict_on_fetch` to the
+request and allow remote CPU reads in `kv_load_tiers`. Each worker calls
+`query` with the request ID. For an advertised remote block, it calls
+`probe` to check the required pieces while the scheduler continues to
+serve other requests. Once all required ranks confirm, `deliver` copies
+peer data directly into GPU pages. A probe does not reserve the data.
+Keep the launcher's default asynchronous loads (`sync_load_budget_bytes=0`)
+so vLLM can recompute if the peer evicts a page before delivery.
 
-If a worker reply arrives stale, the connector retries once. If a fresh
-answer expires while the request waits for an execution slot, the connector
-asks Guard again when the scheduler returns. It never loads from an expired
-answer. After eight such retries per request, it falls back to recomputation.
+When a local hit expires while a request waits for an execution slot,
+the scheduler rechecks it on demand up to eight times. This also applies
+to hinted requests that hit entirely in local memory. Late replies and
+batches with expired peer confirmations get one retry. After that, vLLM
+recomputes the missing prefix.
 
 ### Host recency updates
 
