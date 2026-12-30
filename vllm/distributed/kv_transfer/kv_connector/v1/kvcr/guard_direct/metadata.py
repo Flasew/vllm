@@ -91,7 +91,11 @@ def query_rows(reply, count):
 
 
 def merge_local(streams):
-    return [min(row) for row in zip(*streams, strict=True)]
+    # A fully ready rank places no constraints on the other ranks.
+    partial = [rows for rows in streams if rows.count(LOCAL) != len(rows)]
+    if len(partial) <= 1:
+        return partial[0] if partial else streams[0]
+    return [min(row) for row in zip(*partial, strict=True)]
 
 
 class RankQuorum:
