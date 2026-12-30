@@ -482,6 +482,22 @@ def test_hint_is_forwarded_and_retired_after_the_transfer(actor, hint):
     actor.client.discard_hint.assert_called_once_with("req")
 
 
+def test_mixed_rank_replies_preserve_misses_and_pending_writes(clients):
+    hit, miss, wait = LOCAL, MISS, PENDING
+    with closing(RankQuorum(_config(single=False), max_pending=8)) as quorum:
+        for partial in (1, 2):
+            qid = quorum.request("query", "r", KEYS)
+            for rank, client in enumerate(clients):
+                rows = [hit] * 4
+                if rank < partial:
+                    rows = (
+                        [hit, wait, miss, wait] if rank == 0 else [hit, hit, wait, miss]
+                    )
+                client.drain.return_value = [Response(qid, statuses=rows)]
+            [reply] = quorum.drain()
+            assert reply.statuses == [hit, wait, miss, wait if partial == 1 else miss]
+
+
 def test_reply_retries_until_sent_or_scheduler_disconnects(actor):
     socket = Mock()
     poll = msgspec.msgpack.encode(metadata.Request(1, "poll"))

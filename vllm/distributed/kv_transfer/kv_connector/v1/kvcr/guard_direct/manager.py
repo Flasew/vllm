@@ -233,6 +233,13 @@ class DirectGuardManager(OffloadingManager):
         if state.hits:
             deadline = min(deadline, state.observations_expire_at)
         state.observations_expire_at = deadline
+        if rows.count(LOCAL) == len(keys):
+            state.hits.update(keys)
+            return
+        if rows.count(MISS) == len(keys):
+            state.misses.update(keys)
+            state.hits.difference_update(keys)
+            return
         for key, status in zip(keys, rows, strict=True):
             if status == MISS:
                 state.misses.add(key)

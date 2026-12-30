@@ -42,6 +42,13 @@ def encode_rows(rows):
         return []
     hit, miss = QueryStatus.HIT, QueryStatus.MISS
     local = CacheTier.LOCAL_G2
+    # KVCR reuses immutable pairs. Compare with the first row by identity when possible.
+    first = rows[0]
+    if first == (hit, local) and rows.count(first) == len(rows):
+        return [LOCAL] * len(rows)
+    if first == (miss, None) and rows.count(first) == len(rows):
+        return [MISS] * len(rows)
+
     result = []
     for status, tier in rows:
         if status is hit and tier is local:

@@ -78,20 +78,26 @@ class MetadataClient:
 
 # Private worker IPC. The minimum local status is the TP-wide result.
 MISS, PENDING, LOCAL = range(3)
-_ALLOWED = (MISS, PENDING, LOCAL)
+_ALLOWED = frozenset((MISS, PENDING, LOCAL))
 
 
 def query_rows(reply, count):
     rows = reply.statuses
     if len(rows) != count or (
-        rows.count(LOCAL) != count and any(s not in _ALLOWED for s in rows)
+        rows.count(LOCAL) != count and not _ALLOWED.issuperset(rows)
     ):
         raise ValueError("Invalid Guard status or count")
     return rows
 
 
 def merge_local(streams):
-    return [min(row) for row in zip(*streams, strict=True)]
+    # A fully ready rank places no constraints on the other ranks.
+    partial = [rows for rows in streams if rows.count(LOCAL) != len(rows)]
+    if not partial:
+        return streams[0]
+    if all(rows == partial[0] for rows in partial[1:]):
+        return partial[0]
+    return [min(row) for row in zip(*partial, strict=True)]
 
 
 class RankQuorum:
