@@ -15,7 +15,9 @@ shard of the host cache.
 
 Use a dedicated vLLM 0.35.0 build environment and a KVCR checkout with
 [replica broadcast](https://github.com/ai-dynamo/kvcr/pull/291).
-Use matching installations on each host. From the vLLM repository root run
+Use the version with rank support in `ZmqPeerControlChannel` and matching
+installations on each host. Restart Guard with the updated launcher before
+starting workers. From the vLLM repository root run
 
 ```bash
 uv pip install -e /path/to/kvcr "nixl>=1.5,<1.6"
@@ -111,24 +113,17 @@ fanout. Loads still depend on completion across all required ranks.
 
 ## Router hints and residency
 
-The scheduler forwards a request's `kv_hints` to all workers before lookup.
-Only rank 0 receives rejected actions for reporting. Standalone hints
-arrive at rank 0's advertised address and KVCR forwards valid actions to
-the other ranks, including during Guard takeover. Each rank checks its own
-cache. Use the base port for peers. KVCR applies the rank offset once.
-The frontend must pass the envelope through to vLLM. The standard OpenAI
+Send standalone hints to the replica's advertised address. KVCR forwards
+them to all ranks, including during Guard takeover. For request-scoped
+hints, pass `kv_hints` through the frontend to vLLM. The standard OpenAI
 completion endpoint does not expose this argument.
 
 To stage a prefix ahead of a request, send `kv.prefetch` to the **source**
 control address with the destination's advertised `destination_control_endpoint`
 and the `block_hashes` from KV events. KVCR copies pages into the
-destination's Guard shards. The scheduler requires a local hit from
-every TP owner of a block.
-For each new request with remote hints enabled, the first batch checks
-the workers directly because the scheduler may not yet know about
-prefetched pages.
-Delivery checks the requested pieces. A failed asynchronous load triggers
-recomputation.
+destination's Guard shards. With remote hints enabled, vLLM checks the
+workers directly on the first lookup to find newly prefetched pages.
+A hit requires all pieces of a block. If a load fails, vLLM recomputes it.
 
 - `kv.move` also requests source eviction after the transfer succeeds.
 - `kv.no_retain` changes retention advice for future optional deposits.
@@ -175,16 +170,11 @@ python "$example/run.py" --guard-service -- "${vllm_command[@]}"
 python "$example/run.py" -- "${vllm_command[@]}"
 ```
 
-Restart just the worker command after worker loss. During startup the connector
-uses KVCR's LRU admission hook to collect the blocks restored to local DRAM.
-The scheduler combines the keys from every worker before applying live stores
-or evictions. It skips lookups for absent keys only when it has a complete
-inventory. Recovered blocks do not generate duplicate router store events.
-If collection fails, the scheduler queries workers directly and forwards
-evictions conservatively. The router may see repeated removals or miss
-some available blocks until a successful restart.
+After worker loss, restart only the worker command. In-flight requests are
+lost. The connector rediscovers cached blocks without announcing them as
+new stores. If that fails, vLLM queries the workers directly. The router
+may miss available blocks or see repeated removals until the next successful restart.
 
-In-flight requests are lost.
 Service loss requires a cold restart. Start with empty pools when changing
 the model, layout or code. The launcher hashes the installed service,
 connector and launcher sources to reject incompatible restarts.
