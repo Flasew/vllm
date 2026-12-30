@@ -41,6 +41,7 @@ class _RequestState:
     observations_expire_at: float = 0.0
     epoch: int = 0
     retried_expiry: bool = False
+    gate_misses: bool = False
 
     def expire(self, keys):
         # A scheduler step can outlast every reply. Retry once per request,
@@ -97,7 +98,6 @@ class DirectGuardManager(OffloadingManager):
         self._events = []
         self._poll_id = None
         self._inventory_gate = bool(extra.get("metadata_inventory_gate"))
-        self._gate_misses = self._inventory_gate
         self._local_ready = set()
         self._initial_inventory = self._inventory_gate and extra.get(
             "direct_persistent", False
@@ -122,10 +122,9 @@ class DirectGuardManager(OffloadingManager):
             # A cancelled job may still drain after vLLM reuses its ID.
             state.hint_id = f"direct-{uuid4().hex}"
             state.pending_hint = hint
-        # Standalone prefetch can publish while the scheduler is idle.
-        # Check the first batch against workers before trusting absent keys.
-        if not self._requests and self._inventory_gate and self._client.remote:
-            self._gate_misses = False
+        # Standalone prefetch may finish between any two requests. A poll
+        # from an earlier request cannot establish that a key is absent.
+        state.gate_misses = self._inventory_gate and not self._client.remote
         self._requests[rid] = state
         return state
 
@@ -147,7 +146,7 @@ class DirectGuardManager(OffloadingManager):
         if key not in state.known and (
             len(state.known) >= self._max_keys
             or (
-                self._gate_misses and not state.hint_id and key not in self._local_ready
+                state.gate_misses and not state.hint_id and key not in self._local_ready
             )
         ):
             return LookupResult.MISS
@@ -243,6 +242,8 @@ class DirectGuardManager(OffloadingManager):
         if self._clock() >= deadline:
             state.expire(keys)
             return
+        # The first query reply carries inventory from every rank.
+        state.gate_misses = self._inventory_gate
         if state.hits:
             deadline = min(deadline, state.observations_expire_at)
         state.observations_expire_at = deadline
@@ -320,7 +321,6 @@ class DirectGuardManager(OffloadingManager):
     def on_schedule_end(self, context):
         if self._closed:
             return
-        self._gate_misses = self._inventory_gate
         self._drain()
         try:
             # Finish old request generations first. Never replay an accepted hint.

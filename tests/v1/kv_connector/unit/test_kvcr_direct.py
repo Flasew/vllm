@@ -608,6 +608,7 @@ def test_lookup_processes_replies_at_schedule_end(client, after_idle):
         metadata_inventory_gate=True, metadata_max_keys_per_request=1
     )
     manager = DirectGuardManager(config, client=client)
+    client.remote = after_idle
     context = ReqContext("waiting")
     key = KEYS[0]
     try:
@@ -632,7 +633,43 @@ def test_lookup_processes_replies_at_schedule_end(client, after_idle):
         client.drain.assert_not_called()
         manager.on_schedule_end(None)
         assert manager.lookup(key, context) == LookupResult.HIT
-        assert manager.lookup(KEYS[1], ReqContext("next")) == LookupResult.MISS
+        expected = LookupResult.RETRY if after_idle else LookupResult.MISS
+        assert manager.lookup(KEYS[1], ReqContext("next")) == expected
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_prefetch_after_another_request_starts(monkeypatch, clients, sharded):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    config = _config(single=not sharded, rank_local=sharded)
+    config.extra_config["metadata_inventory_gate"] = True
+    manager = DirectGuardManager(config)
+    ctx = ReqContext("second")
+    try:
+        # The first request keeps the scheduler active. Its outstanding poll
+        # predates a standalone prefetch that has completed on every worker.
+        manager.on_new_request(ReqContext("first"))
+        manager.on_schedule_end(None)
+        manager.on_new_request(ctx)
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        for i, client in enumerate(clients):
+            query = _sent(client)[1]
+            event = dict(tier="LOCAL_G2", keys=query.keys, removed=False)
+            events = [event] if query.keys else []
+            reply = Response(query.id, [LOCAL] * len(query.keys), events)
+            # Rank zero replies a step later than the other ranks.
+            client.drain.side_effect = (
+                [[Response(0)], [], [reply], []]
+                if i == 0
+                else [[Response(0), reply], [], [], []]
+            )
+        manager.on_schedule_end(None)
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        manager.on_schedule_end(None)
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.HIT
+        assert manager.lookup(KEYS[1], ctx) == LookupResult.MISS
     finally:
         manager.shutdown()
 
@@ -672,6 +709,13 @@ def test_repeated_stores_keep_source_order_and_post_failure_barrier(client):
         manager.on_schedule_end(None)
         assert not manager.has_pending_work()
         assert KEYS[0] not in manager._local_ready
+        # A post-store poll cannot rule out a subsequent standalone prefetch.
+        assert manager.lookup(KEYS[0], context) == LookupResult.RETRY
+        client.drain.side_effect = None
+        manager.on_schedule_end(None)
+        [query] = manager._queries
+        client.drain.side_effect = [[Response(query, statuses=[MISS])], []]
+        manager.on_schedule_end(None)
         assert manager.lookup(KEYS[0], context) == LookupResult.MISS
     finally:
         manager.shutdown()
@@ -906,17 +950,21 @@ def test_stale_queries_eventually_allow_recomputation(client, late_reply):
     assert manager.lookup(KEYS[0], ctx) == LookupResult.MISS
 
 
-def test_eviction_only_invalidates_overlapping_requests(client):
-    manager = DirectGuardManager(_config(single=False), client=client)
+@pytest.mark.parametrize("republish", [False, True])
+def test_eviction_only_invalidates_overlapping_requests(client, republish):
+    cfg = _config(single=republish)
+    cfg.extra_config["metadata_inventory_gate"] = republish
+    manager = DirectGuardManager(cfg, client=client)
     a, b = ReqContext("a"), ReqContext("b")
     manager.on_schedule_end(None)
     assert manager.lookup(KEYS[0], a) == LookupResult.RETRY
     assert manager.lookup(KEYS[1], b) == LookupResult.RETRY
     manager.on_schedule_end(None)
     event = dict(keys=[KEYS[0]], tier="LOCAL_G2", removed=True)
+    events = [event, dict(event, removed=False)] if republish else [event]
     client.drain.side_effect = [
         [
-            Response(0, events=[event]),
+            Response(0, events=events),
             Response(1, statuses=[LOCAL]),
             Response(2, statuses=[LOCAL]),
         ],
