@@ -94,12 +94,10 @@ def launcher():
 
 
 @pytest.mark.parametrize("width", [1, 2, 3, 4, 8, 255, 256])
-def test_owner_matches_native_sharding(monkeypatch, width):
-    from kvcr.hints.partition import shard_for_hash
-
+def test_owner_uses_hash_without_group_id(monkeypatch, width):
     monkeypatch.setattr(placement, "INSTANCE_MODE", True)
     for raw in [b"\xff", bytes(range(8)), bytes(range(32)), b"\xff" * 32]:
-        expected = shard_for_hash(int.from_bytes(raw[-8:], "big"), width)
+        expected = int.from_bytes(raw[-8:], "big") % width
         for group in (0, 1, 513):
             assert placement.owner(make_offload_key(raw, group), width) == expected
 

@@ -123,7 +123,7 @@ class DirectIOActor(threading.Thread):
         ports = extra["control_ports"]
         host = extra.get("control_advertise_host", "127.0.0.1")
         if "direct_private_base" in extra:
-            from kvcr.runtime.instance import InstanceEndpoint, ShardChannel
+            from kvcr.runtime.control_channels import InstanceEndpoint, ShardChannel
 
             instance = InstanceEndpoint(
                 host,

@@ -136,11 +136,11 @@ class RankQuorum:
         if not all(map(self._valid_key, keys)):
             raise ValueError("Unexpected Guard metadata key")
         if kind == "hint":
-            from kvcr.hints.partition import request_hints
+            from kvcr.hints.dispatcher import request_hints
 
             if not self.remote or not request_id or keys:
                 raise ValueError("Expected a request-scoped Guard hint")
-            parts = request_hints(hint, len(clients), rank_local=self.rank_local)
+            parts = request_hints(hint, len(clients))
             frames = [
                 msgspec.msgpack.encode(Request(seq, kind, request_id, hint=h))
                 for h in parts

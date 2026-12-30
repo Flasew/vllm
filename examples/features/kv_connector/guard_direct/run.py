@@ -123,7 +123,7 @@ def endpoint():
         return None
     # Only the supervisor imports KVCR here. Worker imports remain lazy so
     # each rank can bind its NIC before NIXL is loaded.
-    from kvcr.runtime.instance import InstanceEndpoint
+    from kvcr.runtime.control_channels import InstanceEndpoint
 
     binding = InstanceEndpoint(
         os.environ["DIRECT_INSTANCE_HOST"],
