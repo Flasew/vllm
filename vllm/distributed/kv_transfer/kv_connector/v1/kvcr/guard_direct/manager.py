@@ -135,10 +135,9 @@ class DirectGuardManager(OffloadingManager):
     def _expire_observations(self, state):
         if state.hits and self._clock() >= state.observations_expire_at:
             expired, state.hits = state.hits, set()
-            state.peer_hits.clear()
-            # A timely local answer can age out while waiting for a slot.
-            # Revalidate on demand. Keep the stricter limit for peer reads.
-            if state.peer:
+            # A hint can allow peer reads even if every hit was local.
+            if state.peer_hits:
+                state.peer_hits.clear()
                 state.expire(expired)
             elif state.hit_retries_left:
                 state.hit_retries_left -= 1

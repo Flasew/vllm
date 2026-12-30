@@ -1106,6 +1106,28 @@ def test_waiting_request_rechecks_expired_hits(client, status, result):
     assert manager.lookup(KEYS[0], ctx) == result
 
 
+@pytest.mark.parametrize("status", [LOCAL, REMOTE])
+def test_hinted_expiry_depends_on_hit_source(client, status):
+    now = 0.0
+    client.remote = True
+    manager = DirectGuardManager(_config(), client=client, clock=lambda: now)
+    ctx = ReqContext("waiting", kv_hints=KvHintsEnvelope("0.1", "m", []))
+    for _ in range(2):
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        client.drain.side_effect = None
+        manager.on_schedule_end(None)
+        replies = [
+            Response(qid, statuses=[status]) if q else Response(qid)
+            for qid, q in manager._queries.items()
+        ]
+        client.drain.side_effect = [replies, []]
+        manager.on_schedule_end(None)
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.HIT
+        now += 6
+    expected = LookupResult.MISS if status == REMOTE else LookupResult.RETRY
+    assert manager.lookup(KEYS[0], ctx) == expected
+
+
 @pytest.mark.parametrize("late_reply", [True, False])
 def test_stale_queries_eventually_allow_recomputation(client, late_reply):
     cfg = _config(single=False)
