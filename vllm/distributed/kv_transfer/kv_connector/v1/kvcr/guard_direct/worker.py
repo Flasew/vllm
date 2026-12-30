@@ -240,7 +240,7 @@ class DirectIOActor(threading.Thread):
     def _launch(self):
         if not self.jobs or len(self.operation_jobs) >= self.MAX_OPERATIONS:
             return
-        from kvcr.types import MemoryRef
+        from kvcr.types import MemoryRefBatch
 
         # Four GETs per PUT under load. Rotate jobs within each class.
         urgent, loads, stores = deque(), deque(), deque()
@@ -261,17 +261,12 @@ class DirectIOActor(threading.Thread):
                 job = (urgent or loads).popleft()
                 self._load_streak += 1
             keys = job.unsent[: self.chunk_limit]
-            refs = {
-                key: [
-                    MemoryRef(
-                        end_point_name=self.agent,
-                        label=label,
-                        element_index=job.mapping[key],
-                    )
-                    for label in self.layout.labels
-                ]
-                for key in keys
-            }
+            refs = MemoryRefBatch(
+                end_point_name=self.agent,
+                keys=keys,
+                labels=self.labels,
+                element_indices=[job.mapping[key] for key in keys],
+            )
             if job.kind == "store":
                 handle = self.client.deposit(refs, expected_layout=self.labels)
             else:
