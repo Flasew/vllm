@@ -141,8 +141,10 @@ peer data directly into GPU pages. A probe does not reserve the data.
 Keep the launcher's default asynchronous loads (`sync_load_budget_bytes=0`)
 so vLLM can recompute if the peer evicts a page before delivery.
 
-If a lookup expires, the scheduler can retry once per request. On further
-expiry it treats the affected keys as misses so the request can recompute.
+If a worker reply arrives stale, the connector retries once. If a fresh
+answer expires while the request waits for an execution slot, the connector
+asks Guard again when the scheduler returns. It never loads from an expired
+answer. After eight such retries per request, it falls back to recomputation.
 
 ### Host recency updates
 

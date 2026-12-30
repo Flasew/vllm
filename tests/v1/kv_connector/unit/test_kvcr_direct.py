@@ -1088,6 +1088,24 @@ def test_isolated_lookups_ignore_router_hints(clients):
     assert [msg.kind for msg in requests if msg.kind != "poll"] == ["query"]
 
 
+@pytest.mark.parametrize(
+    "status, result", [(LOCAL, LookupResult.HIT), (MISS, LookupResult.MISS)]
+)
+def test_waiting_request_rechecks_expired_hits(client, status, result):
+    now = 0.0
+    manager = DirectGuardManager(_config(), client=client, clock=lambda: now)
+    ctx = ReqContext("waiting")
+    for delay, reply in [(0.0, LOCAL), (6.0, LOCAL), (53.0, status)]:
+        now += delay
+        assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+        client.drain.side_effect = None
+        manager.on_schedule_end(None)
+        [qid] = manager._queries
+        client.drain.side_effect = [[Response(qid, statuses=[reply])], []]
+        manager.on_schedule_end(None)
+    assert manager.lookup(KEYS[0], ctx) == result
+
+
 @pytest.mark.parametrize("late_reply", [True, False])
 def test_stale_queries_eventually_allow_recomputation(client, late_reply):
     cfg = _config(single=False)
@@ -1095,7 +1113,7 @@ def test_stale_queries_eventually_allow_recomputation(client, late_reply):
     now = 0.0
     manager = DirectGuardManager(cfg, client=client, clock=lambda: now)
     ctx = ReqContext("r")
-    for _ in range(2):
+    for _ in range(2 if late_reply else 9):
         assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
         client.drain.side_effect = None
         manager.on_schedule_end(None)

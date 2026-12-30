@@ -43,11 +43,11 @@ class _RequestState:
     observations_expire_at: float = 0.0
     epoch: int = 0
     retried_expiry: bool = False
+    hit_retries_left: int = 8
     gate_misses: bool = False
 
     def expire(self, keys):
-        # A scheduler step can outlast every reply. Retry once per request,
-        # then let vLLM recompute the expired keys instead of deferring forever.
+        # Retry late worker replies and expired peer confirmations only once.
         if self.retried_expiry:
             self.misses.update(keys)
         else:
@@ -136,7 +136,15 @@ class DirectGuardManager(OffloadingManager):
         if state.hits and self._clock() >= state.observations_expire_at:
             expired, state.hits = state.hits, set()
             state.peer_hits.clear()
-            state.expire(expired)
+            # A timely local answer can age out while waiting for a slot.
+            # Revalidate on demand. Keep the stricter limit for peer reads.
+            if state.peer:
+                state.expire(expired)
+            elif state.hit_retries_left:
+                state.hit_retries_left -= 1
+                state.forget_unused(expired)
+            else:
+                state.misses.update(expired)
 
     def lookup(self, key, req_context):
         state = self._state(req_context)
