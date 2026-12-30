@@ -6,6 +6,7 @@
 import importlib.util
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -13,6 +14,8 @@ import msgspec
 import pytest
 import zmq
 
+from vllm.config.kv_transfer import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
     connector,
     metadata,
@@ -55,6 +58,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 pytestmark = pytest.mark.skipif(
@@ -77,6 +81,19 @@ def _worker_query(actor, keys):
     return reply
 
 
+@pytest.fixture(scope="module")
+def launcher():
+    path = (
+        Path(__file__).resolve().parents[4]
+        / "examples/features/kv_connector/guard_direct/run.py"
+    )
+    module = importlib.util.spec_from_file_location("kvcr_guard_direct_launcher", path)
+    assert module and module.loader
+    run = importlib.util.module_from_spec(module)
+    module.loader.exec_module(run)
+    return run
+
+
 @pytest.mark.parametrize("width", [1, 2, 3, 4, 8, 255, 256])
 def test_owner_uses_hash_without_group_id(monkeypatch, width):
     monkeypatch.setattr(placement, "INSTANCE_MODE", True)
@@ -84,6 +101,119 @@ def test_owner_uses_hash_without_group_id(monkeypatch, width):
         expected = int.from_bytes(raw[-8:], "big") % width
         for group in (0, 1, 513):
             assert placement.owner(make_offload_key(raw, group), width) == expected
+
+
+def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher):
+    monkeypatch.delenv("DIRECT_REFRESH_ON_FINISH", raising=False)
+    monkeypatch.delenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", raising=False)
+    monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
+    monkeypatch.setenv("DIRECT_INSTANCE_PORT", "17771")
+    monkeypatch.setenv("DIRECT_MLA_SINGLE", "1")
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "0")
+    monkeypatch.setenv("DIRECT_TP_SIZE", "3")
+    monkeypatch.setenv("DIRECT_POOL_GIB", "240")
+    monkeypatch.delenv("DIRECT_POOL_GIB_PER_RANK", raising=False)
+    budget = launcher.pool_budget()
+    assert budget == 80 * placement.GIB
+    config = KVTransferConfig(**launcher.config_for("guard.sock", "digest", budget))
+    extra = config.kv_connector_extra_config
+    assert (
+        KVConnectorFactory.get_connector_class(config)
+        is connector.KVCRDirectGuardConnector
+    )
+    assert OffloadingSpecFactory.get_spec_cls(extra) is spec.KVCRDirectGuardSpec
+    assert extra["control_ports"] == [17771]
+    assert extra["guard_pool_bytes"] == budget
+    assert extra["cpu_bytes_to_use"] == 0
+    assert not extra["direct_refresh_on_finish"]
+    assert extra["direct_refresh_on_arrival_min_blocks"] == 1024
+    monkeypatch.setenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "0")
+    disabled = launcher.config_for("guard.sock", "digest", budget)
+    assert (
+        disabled["kv_connector_extra_config"]["direct_refresh_on_arrival_min_blocks"]
+        == 0
+    )
+    monkeypatch.setenv("DIRECT_REFRESH_ON_FINISH", "1")
+    monkeypatch.setenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "512")
+    cfg = launcher.config_for("guard.sock", "digest", budget)
+    assert cfg["kv_connector_extra_config"]["direct_refresh_on_finish"]
+    assert (
+        cfg["kv_connector_extra_config"]["direct_refresh_on_arrival_min_blocks"] == 512
+    )
+    monkeypatch.setenv("DIRECT_TP_SIZE", "1")
+    monkeypatch.setattr(spec, "INSTANCE_MODE", True)
+    one = _config(width=1)
+    one.extra_config.update(
+        launcher.config_for("guard.sock", "digest", budget)["kv_connector_extra_config"]
+    )
+    assert not spec.KVCRDirectGuardSpec(one).replicated_layout
+    monkeypatch.setenv("DIRECT_TP_SIZE", "3")
+    monkeypatch.setenv("DIRECT_INSTANCE_PORT", "65535")
+    with pytest.raises(ValueError):
+        launcher.endpoint()
+
+
+@pytest.mark.parametrize(("width", "block"), [(1, 32), (3, 64), (4, 128), (8, 16)])
+def test_sharded_spec_and_launcher(monkeypatch, launcher, width, block):
+    monkeypatch.delenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", raising=False)
+    monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
+    monkeypatch.setenv("DIRECT_TP_SIZE", str(width))
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "1")
+    monkeypatch.setenv("DIRECT_MLA_SINGLE", "0")
+    monkeypatch.setenv("DIRECT_BLOCK_TOKENS", str(block))
+    monkeypatch.setattr(spec, "INSTANCE_MODE", True)
+    config = _config(single=False, rank_local=True, block=block, width=width)
+    budget = launcher.pool_budget(smoke=True)
+    cfg = launcher.config_for("guard.sock", "digest", budget)
+    config.extra_config.update(cfg["kv_connector_extra_config"])
+    assert config.extra_config["direct_rank_local"]
+    assert not config.extra_config["direct_mla_single"]
+    assert config.extra_config["router_hint_block_size"] == block
+    assert (
+        config.extra_config["direct_refresh_on_arrival_min_blocks"] == 65_536 // block
+    )
+    assert not spec.KVCRDirectGuardSpec(config).replicated_layout
+    binding = launcher.endpoint()
+    local = launcher.storage_identity(budget, (), binding)
+    monkeypatch.setenv("DIRECT_BLOCK_TOKENS", str(block * 2))
+    assert launcher.storage_identity(budget, (), binding) != local
+    monkeypatch.setenv("DIRECT_MLA_SINGLE", "1")
+    with pytest.raises(ValueError, match="Choose one"):
+        launcher.endpoint()
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "0")
+    assert launcher.storage_identity(budget, (), binding) != local
+    config.extra_config["direct_mla_single"] = True
+    with pytest.raises(ValueError, match="Rank-local Guard"):
+        spec.KVCRDirectGuardSpec(config)
+
+
+def test_sharded_launch_requires_endpoint_and_block_size(monkeypatch, launcher):
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "1")
+    monkeypatch.delenv("DIRECT_INSTANCE_HOST", raising=False)
+    monkeypatch.delenv("DIRECT_MLA_SINGLE", raising=False)
+    with pytest.raises(ValueError, match="DIRECT_INSTANCE_HOST"):
+        launcher.endpoint()
+    monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
+    monkeypatch.delenv("DIRECT_BLOCK_TOKENS", raising=False)
+    with pytest.raises(ValueError, match="DIRECT_BLOCK_TOKENS"):
+        launcher.block_tokens()
+
+
+def test_guard_pool_allocation(launcher):
+    from kvcr.service.server import _parse_pool_sizes_gb
+
+    for budget in [placement.GIB, 100 * placement.GIB]:
+        for sizes in [
+            [41984] * 78 + [8448] * 21,
+            [3503040],
+            [41984] * 79 + [8448] * 22,
+        ]:
+            shares = _parse_pool_sizes_gb(launcher.pool_sizes(sizes, budget))
+            assert sum(shares) == budget
+            assert (
+                min(n // size for n, size in zip(shares, sizes))
+                >= budget // sum(sizes) - 1
+            )
 
 
 def _config(*, single=True, sizes=(128,), rank_local=False, block=64, width=4):
