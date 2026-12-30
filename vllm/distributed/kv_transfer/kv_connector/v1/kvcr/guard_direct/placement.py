@@ -10,6 +10,11 @@ PACKED_BLOCK_TOKENS = 64
 INSTANCE_MODE = "DIRECT_INSTANCE_HOST" in os.environ
 
 
+def rank_ports(extra):
+    # Older single-endpoint launchers used a reserved port range as a mode flag.
+    return extra.get("direct_rank_ports", "direct_private_base" in extra)
+
+
 def size(value):
     if type(value) is str and value.isascii() and value.isdecimal():
         value = int(value)
@@ -45,3 +50,15 @@ def from_config(parallel):
 def router_hash(key: bytes) -> int:
     """The group ID occupies the last four bytes of a vLLM OffloadKey."""
     return int.from_bytes(key[-12:-4], "big")
+
+
+def owner(key: bytes, tp=None) -> int:
+    if not isinstance(key, bytes) or len(key) < 5:
+        raise ValueError("Expected a block hash and a four-byte group ID")
+    width = launched_size() if tp is None else tp
+    if not INSTANCE_MODE:
+        return key[0] % width
+    # The router uses the low 64 hash bits preceding the four-byte group ID.
+    if width & (width - 1) == 0:
+        return key[-5] & (width - 1)
+    return router_hash(key) % width

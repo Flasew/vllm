@@ -4,12 +4,25 @@
 """CPU checks for the direct KVCR adapter and its sharded Guard endpoint."""
 
 import importlib.util
+from contextlib import closing
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
+    metadata,
+    placement,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.layout import (
     PackedLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata import (
+    LOCAL,
+    MISS,
+    PENDING,
+    RankQuorum,
+    Response,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -34,7 +47,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _config(*, single=False, sizes=(128,), rank_local=False, block=64, width=4):
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 8, 255, 256])
+def test_owner_uses_hash_without_group_id(monkeypatch, width):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    for raw in [b"\xff", bytes(range(8)), bytes(range(32)), b"\xff" * 32]:
+        expected = int.from_bytes(raw[-8:], "big") % width
+        for group in (0, 1, 513):
+            assert placement.owner(make_offload_key(raw, group), width) == expected
+
+
+def _config(*, single=True, sizes=(128,), rank_local=False, block=64, width=4):
     return OffloadingConfig(
         groups=(OffloadingGroupConfig(block, tuple(map(str, range(len(sizes)))), 0),),
         worker_kv_bytes_per_block=sum(sizes),
@@ -43,7 +65,7 @@ def _config(*, single=False, sizes=(128,), rank_local=False, block=64, width=4):
             "direct_mla_single": single,
             "direct_rank_local": rank_local,
             "router_hint_block_size": block,
-            **({"direct_private_base": 5000} if single or rank_local else {}),
+            **({"direct_rank_ports": True} if single or rank_local else {}),
         },
         engine_id="test",
         model=OffloadingModelConfig("test", "fp8_ds_mla" if single else "float16"),
@@ -51,12 +73,99 @@ def _config(*, single=False, sizes=(128,), rank_local=False, block=64, width=4):
         parallel=OffloadingParallelConfig(
             0, width, width, width, 1, 1, 1, 0, 1, None, False
         ),
-        replicated_layout=single,
+        replicated_layout=single and width > 1,
     )
+
+
+@pytest.fixture
+def clients(monkeypatch, request):
+    # Only the IPC boundary is simulated. Use the real quorum and wire replies.
+    width = getattr(request, "param", 4)
+    clients = [Mock(spec=metadata.MetadataClient) for _ in range(width)]
+    for client in clients:
+        client.outbox = []
+        client.drain.return_value = []
+    monkeypatch.setattr(metadata, "MetadataClient", Mock(side_effect=clients))
+    return clients
+
+
+def _sent(client):
+    return [
+        msgspec.msgpack.decode(frame, type=metadata.Request) for frame in client.outbox
+    ]
+
+
+@pytest.fixture
+def quorum(monkeypatch, clients):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    with closing(RankQuorum(_config(), max_pending=8)) as quorum:
+        yield quorum
 
 
 HASHES = (2, 0, 6, 3)
 KEYS = tuple(make_offload_key(n.to_bytes(8, "big"), 0) for n in HASHES)
+
+
+@pytest.fixture
+def hint():
+    return {
+        "protocol_version": "0.1",
+        "message_id": "m",
+        "actions": [
+            dict(
+                action_id="a",
+                action_type="kv.fetch",
+                action_version="1.0",
+                payload=dict(
+                    source_control_endpoint="tcp://source:1",
+                    block_hashes=list(HASHES),
+                ),
+            )
+        ],
+    }
+
+
+def test_hint_requires_scoped_control_message(quorum, clients, hint):
+    with pytest.raises(ValueError):
+        quorum.request("hint", hint=hint)
+    with pytest.raises(ValueError):
+        quorum.request("query", "r", KEYS, hint=hint)
+    with pytest.raises(ValueError):
+        quorum.request("hint", "r")
+    for client in clients:
+        assert not client.outbox
+    mixed = dict(hint, actions=[None, *hint["actions"]])
+    quorum.request("hint", "r", hint=mixed)
+    assert _sent(clients[0])[0].hint == mixed
+    assert all(_sent(c)[0].hint == hint for c in clients[1:])
+
+
+def test_replica_quorum_and_withdrawal(clients):
+    with closing(RankQuorum(_config(single=False), max_pending=8)) as quorum:
+        # Three reporters are insufficient. The last rank publishes the key,
+        # then withdraws it on eviction, even though all other ranks still hit.
+        for changed, removed, published in [
+            ({0, 1, 2}, False, False),
+            ({3}, False, True),
+            ({3}, True, True),
+        ]:
+            query = quorum.request("query", "r", KEYS[:1])
+            event = dict(removed=removed, tier="LOCAL_G2", keys=list(KEYS[:1]))
+            complete = published and not removed
+            for rank, client in enumerate(clients):
+                hit = rank < 3 or complete
+                status = LOCAL if hit else MISS
+                client.drain.return_value = [
+                    Response(
+                        query,
+                        statuses=[status],
+                        events=[event] if rank in changed else [],
+                    )
+                ]
+            [merged] = quorum.drain()
+            expected = LOCAL if complete else MISS
+            assert merged.statuses == [expected]
+            assert merged.events == ([event] if published else [])
 
 
 def test_layout_rejects_wrong_address(monkeypatch):
@@ -132,3 +241,34 @@ def test_gpu_job_releases_after_completion_and_quiescence():
     result = job.try_result(hazards, visibility)
     assert result.job_id == 4 and result.success
     visibility.complete_reads.assert_called_once_with()
+
+
+@pytest.mark.parametrize("bad", [[], [255], [-1]])
+def test_quorum_checks_every_rank_even_when_others_hit(clients, bad):
+    with closing(RankQuorum(_config(single=False), max_pending=8)) as quorum:
+        qid = quorum.request("query", "r", KEYS[:1])
+        for i, client in enumerate(clients):
+            rows = bad if i == 3 else [LOCAL]
+            client.drain.return_value = [Response(qid, statuses=rows)]
+        with pytest.raises(ValueError, match="status"):
+            quorum.drain()
+
+
+def test_replicated_lookup_returns_original_order_with_empty_owner(quorum, clients):
+    qid = quorum.request("query", "r", KEYS)
+    hit, miss, wait = LOCAL, MISS, PENDING
+    for client, rows in zip(clients, ([hit], [], [wait, miss], [hit]), strict=True):
+        client.drain.return_value = [Response(qid, statuses=rows)]
+    assert _sent(clients[1]) == [metadata.Request(qid, "poll")]
+    assert _sent(clients[2]) == [
+        metadata.Request(qid, "query", "r", [KEYS[0], KEYS[2]])
+    ]
+    [merged] = quorum.drain()
+    assert merged.statuses == [wait, hit, miss, hit]
+
+
+def test_duplicate_rank_reply_cannot_complete_a_quorum(quorum, clients):
+    seq = quorum.request("poll")
+    clients[0].drain.return_value = [Response(seq), Response(seq)]
+    with pytest.raises(ValueError, match="Duplicate"):
+        quorum.drain()
