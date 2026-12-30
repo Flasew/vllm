@@ -18,11 +18,12 @@ class MessageID(msgspec.Struct):
     id: int
 
 
-class Request(MessageID):
+class Request(MessageID, omit_defaults=True):
     kind: Literal["query", "hint", "finish", "touch", "poll"]
     request_id: str = ""
     keys: list[bytes] = []
     hint: Any = None
+    peer: Literal["allow", "only"] | None = None
 
 
 class Response(MessageID):
@@ -76,9 +77,10 @@ class MetadataClient:
         self.outbox.clear()
 
 
-# Private worker IPC. The minimum local status is the TP-wide result.
-MISS, PENDING, LOCAL = range(3)
-_ALLOWED = (MISS, PENDING, LOCAL)
+# A single missing or pending slice blocks the whole page. If any required
+# slice comes from a peer, attribute the page to P2P.
+MISS, PENDING, REMOTE, LOCAL = range(4)
+_ALLOWED = (MISS, PENDING, REMOTE, LOCAL)
 
 
 def query_rows(reply, count):
@@ -122,13 +124,15 @@ class RankQuorum:
     def _valid_key(self, key):
         return isinstance(key, bytes) and len(key) > 4 and key[-4:] in self.groups
 
-    def request(self, kind, request_id="", keys=(), hint=None):
+    def request(self, kind, request_id="", keys=(), hint=None, *, peer=None):
         if not self.clients:
             raise RuntimeError("metadata client is closed")
         if len(self.pending) >= self.max_pending:
             raise BufferError("TP metadata window is full")
         if (kind == "hint") != (hint is not None):
             raise ValueError("Expected a hint only on a Guard hint request")
+        if peer and (not self.remote or kind != "query" or not request_id):
+            raise ValueError("Peer lookup requires a routed request")
         seq = self.sequence
         order = bytearray()
         clients = self.clients
@@ -158,7 +162,7 @@ class RankQuorum:
                     order.append(rank)
             frames = [
                 msgspec.msgpack.encode(
-                    Request(seq, kind, request_id, part)
+                    Request(seq, kind, request_id, part, peer=peer)
                     if part or kind == "finish"
                     else Request(seq, "poll")
                 )
@@ -166,7 +170,9 @@ class RankQuorum:
             ]
         else:
             # Shared rank-local keys need one encoding, even at TP > 1.
-            frame = msgspec.msgpack.encode(Request(seq, kind, request_id, list(keys)))
+            frame = msgspec.msgpack.encode(
+                Request(seq, kind, request_id, list(keys), peer=peer)
+            )
             frames = [frame] * len(clients)
         for client, frame in zip(clients, frames, strict=True):
             client.outbox.append(frame)

@@ -96,6 +96,10 @@ class NixlFanout:
             self.desc[r] = a.prep_xfer_dlist(name, table, mem_type="VRAM")
             self.counts[r] = rows
         self._barrier(b"init")
+        # An owner can spend the entire 30 s transport timeout waiting for a
+        # missing source before reporting failure. Use the worker's load fence.
+        for sock in self.sockets.values():
+            sock.settimeout(600)
 
     def _gather(self, payload):
         buf = msgspec.msgpack.encode(payload)
@@ -185,6 +189,8 @@ class NixlFanout:
     def close(self):
         if self.active or self.failed:
             raise RuntimeError("Retaining registrations after peer failure")
+        for sock in self.sockets.values():
+            sock.settimeout(30)
         self._barrier(b"closing")
         for desc in self.desc.values():
             self.agent.release_dlist_handle(desc)

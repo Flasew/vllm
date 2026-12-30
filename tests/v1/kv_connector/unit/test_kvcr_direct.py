@@ -21,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct import (
     metadata,
     placement,
     spec,
+    worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.layout import (
     PackedLayout,
@@ -32,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.kvcr.guard_direct.metadata imp
     LOCAL,
     MISS,
     PENDING,
+    REMOTE,
     RankQuorum,
     Response,
 )
@@ -851,6 +853,76 @@ def test_hint_is_forwarded_and_retired_after_the_transfer(actor, hint):
     actor.jobs.clear()
     actor._poll()
     actor.client.discard_hint.assert_called_once_with("req")
+
+
+def test_fetch_requires_every_rank(clients, hint):
+    from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+    manager = DirectGuardManager(_config(single=False, rank_local=True))
+    ctx = ReqContext("r", kv_hints=msgspec.convert(hint, type=KvHintsEnvelope))
+    assert all(manager.lookup(k, ctx) == LookupResult.RETRY for k in KEYS)
+    manager.on_schedule_end(None)
+    for rank, client in enumerate(clients):
+        advice, query, poll = _sent(client)
+        assert query.peer == "allow" and query.request_id == advice.request_id
+        rows = [REMOTE, PENDING, MISS, LOCAL] if rank == 2 else [LOCAL] * 4
+        client.drain.side_effect = [
+            [Response(advice.id), Response(query.id, statuses=rows), Response(poll.id)],
+            [],
+        ]
+    manager.on_schedule_end(None)
+    assert [manager.lookup(k, ctx) for k in KEYS] == [
+        LookupResult.HIT,
+        LookupResult.RETRY,
+        LookupResult.MISS,
+        LookupResult.HIT,
+    ]
+    assert manager.get_load_source(KEYS[0], ctx) == CacheHitSource.P2P
+    assert manager.get_load_source(KEYS[3], ctx) == CacheHitSource.HOST
+    assert manager.prepare_load(KEYS[:1], ctx).request_id == advice.request_id
+    manager.shutdown()
+
+
+def test_fetch_only_delivers_confirmed_peer_rows(actor, monkeypatch):
+    from kvcr.types import CacheTier, QueryStatus
+
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=clock))
+    peer = QueryStatus.FETCHABLE, CacheTier.REMOTE_G2
+    local = QueryStatus.HIT, CacheTier.LOCAL_G2
+    actor.client.query.return_value = [peer, local] * 2
+    actor.client.probe.return_value = 7
+    reply = Response(1)
+    for _ in range(2):
+        actor._query("r", KEYS, reply, "allow")
+        assert reply.statuses == [PENDING, LOCAL] * 2
+    actor.client.query.assert_called_with(KEYS, "r", expected_layout=["p0"])
+    actor.client.probe.assert_called_once_with(
+        list(KEYS[::2]), "r", expected_layout=["p0"]
+    )
+    actor.client.poll_completed.return_value = [
+        (7, {k: SimpleNamespace(success=True) for k in KEYS[::2]})
+    ]
+    actor._poll()
+    actor._query("r", KEYS, reply, "allow")
+    assert reply.statuses == [REMOTE, LOCAL] * 2
+    actor.client.query.return_value = [peer, peer]
+    actor.client.deliver.side_effect = [8, 9]
+    job = actor.jobs[0] = worker.IOJob(
+        0, "load", "r", dict(zip(KEYS, range(4))), None, 128
+    )
+    actor._launch()
+    actor._launch()
+    remote, local = actor.client.deliver.call_args_list
+    assert remote.kwargs["request_id"] == "r"
+    assert remote.args[0].element_indices == [0, 2]
+    assert local.kwargs["request_id"] is None
+    assert local.args[0].element_indices == [1, 3]
+    clock.return_value = actor.peer_ttl
+    stale = actor.jobs[1] = worker.IOJob(1, "load", "r", {KEYS[0]: 4}, None, 128)
+    actor._launch()
+    assert stale.failed and not stale.pending_keys and job.pending_keys == set(KEYS)
+    assert actor.client.deliver.call_count == 2
 
 
 def test_mixed_rank_replies_preserve_misses_and_pending_writes(clients):
