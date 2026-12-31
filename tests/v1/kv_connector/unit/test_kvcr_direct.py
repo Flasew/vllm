@@ -1184,6 +1184,106 @@ def test_hinted_expiry_depends_on_hit_source(client, status):
     assert manager.lookup(KEYS[0], ctx) == expected
 
 
+@pytest.mark.parametrize(
+    "action,expected",
+    [
+        ("wait", LookupResult.HIT),
+        ("cancel", LookupResult.RETRY),
+        ("load", LookupResult.RETRY),
+        ("store", LookupResult.RETRY),
+        ("failed", LookupResult.MISS),
+    ],
+)
+def test_renew_only_while_queued(client, action, expected):
+    now = 0
+    manager = DirectGuardManager(_config(), client=client, clock=lambda: now)
+    ctx = ReqContext("waiting")
+    key = KEYS[0]
+    assert manager.lookup(key, ctx) == LookupResult.RETRY
+    # No foreground lookups for several freshness windows.
+    for now in (0, 4, 8, 12):
+        start = client.request.call_count
+        manager.on_schedule_end(None)
+        calls = client.request.call_args_list[start:]
+        qid = start + calls.index(call("query", ctx.req_id, (key,), peer=None))
+        assert not now or not manager.has_pending_work()
+        if now == 12:
+            if action == "cancel":
+                manager.on_request_finished(ctx)
+                ctx = ReqContext(ctx.req_id)
+                manager.on_new_request(ctx)
+            elif action == "load":
+                manager.prepare_load([key], ctx)
+            elif action == "store":
+                manager.prepare_store([key], ctx, trigger=None)
+            elif action == "failed":
+                manager.mark_load_failure(ctx.req_id)
+        client.drain.side_effect = [[Response(qid, statuses=[LOCAL])], []]
+        manager.on_schedule_end(None)
+        client.drain.side_effect = None
+    now = 14
+    assert manager.lookup(key, ctx) == expected
+
+
+@pytest.mark.parametrize("withdrawal", ["miss", "pending", "invalidate", "no_reply"])
+def test_expiry_during_prefix_scan(client, withdrawal):
+    now = 0
+    manager = DirectGuardManager(_config(), client=client, clock=lambda: now)
+    ctx = ReqContext("scan")
+    a, b = KEYS[:2]
+    for key in (a, b):
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+    manager.on_schedule_end(None)
+    client.drain.side_effect = [[Response(0, statuses=[LOCAL, MISS])], []]
+    manager.on_schedule_end(None)
+    client.drain.side_effect = None
+    now = 4
+    manager.on_schedule_end(None)
+    assert manager.lookup(a, ctx) == LookupResult.HIT
+    if withdrawal != "no_reply":
+        query = call("query", ctx.req_id, (a,), peer=None)
+        qid = client.request.call_args_list.index(query)
+        removed = dict(keys=[a], tier="LOCAL_G2", removed=True)
+        events = (
+            [removed, dict(removed, removed=False)]
+            if withdrawal == "invalidate"
+            else []
+        )
+        status = {"miss": MISS, "pending": PENDING}.get(withdrawal, LOCAL)
+        client.drain.return_value = [Response(qid, statuses=[status], events=events)]
+    now = 5
+    # A MISS here would let the scheduler count the withdrawn first key.
+    assert manager.lookup(b, ctx) == LookupResult.RETRY
+    assert manager.lookup(a, ctx) != LookupResult.HIT
+
+
+def test_recheck_budget_and_backpressure(client):
+    now = 0
+    ctx = ReqContext("waiting")
+    manager = DirectGuardManager(_config(), client=client, clock=lambda: now)
+    assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+    client.request.side_effect = [0, 1, BufferError(), *range(2, 68)]
+    manager.on_schedule_end(None)
+    client.drain.side_effect = [[Response(0, statuses=[LOCAL])], []]
+    manager.on_schedule_end(None)
+    client.drain.side_effect = None
+    now = 3
+    manager.on_schedule_end(None)  # Full transport, no budget spent.
+    for qid in range(2, 66):
+        manager.on_schedule_end(None)
+        manager.on_schedule_end(None)  # No duplicate while pending.
+        client.drain.side_effect = [[Response(qid, statuses=[LOCAL])], []]
+        manager.on_schedule_end(None)
+        client.drain.side_effect = None
+        now += 3
+    manager.on_schedule_end(None)
+    assert client.request.call_count == 67
+    now += 3
+    assert manager.lookup(KEYS[0], ctx) == LookupResult.RETRY
+    manager.on_schedule_end(None)
+    assert manager.has_pending_work()
+
+
 @pytest.mark.parametrize("late_reply", [True, False])
 def test_stale_queries_eventually_allow_recomputation(client, late_reply):
     cfg = _config(single=False)

@@ -44,6 +44,12 @@ class _RequestState:
     retried_expiry: bool = False
     hit_retries_left: int = 8
     gate_misses: bool = False
+    rechecks_left: int = 64
+    rechecking: tuple[bytes, ...] = ()
+
+    def stop_rechecks(self):
+        self.rechecks_left = 0
+        self.rechecking = ()
 
     def expire(self, keys):
         # Retry late worker replies and expired peer confirmations only once.
@@ -95,6 +101,7 @@ class DirectGuardManager(OffloadingManager):
         self._client = client
         self._requests: dict[str, _RequestState] = {}
         self._queries = {}  # Pending reply ID -> query context, or None for a barrier.
+        self._rechecks = {}  # Optional work never keeps the engine alive.
         self._finishes = deque()
         self._events = []
         # The v0.35 tracker assigns each lookup/store a CPU-primary residency.
@@ -139,31 +146,45 @@ class DirectGuardManager(OffloadingManager):
         self._requests[rid] = state
         return state
 
-    def _expire_observations(self, state):
-        if state.hits and self._clock() >= state.observations_expire_at:
-            expired, state.hits = state.hits, set()
-            # A hinted request can still hit entirely in local memory.
-            if state.peer_hits:
-                state.peer_hits.clear()
-                state.expire(expired)
-            elif state.hit_retries_left:
-                state.hit_retries_left -= 1
-                state.forget_unused(expired)
-            else:
-                state.misses.update(expired)
+    def _expire_observations(self, state, key=None):
+        if not state.hits or self._clock() < state.observations_expire_at:
+            return False
+        rescan = len(state.hits) > 1 or key not in state.hits
+        if key is not None and state.rechecking:
+            # The first lookup may precede the end-of-step drain. A withdrawal
+            # must restart the scan even if the next key would end it with MISS.
+            previous = state.rechecking
+            self._drain()
+            if self._clock() < state.observations_expire_at:
+                return not state.hits.issuperset(previous)
+            if not state.hits:
+                return True
+        expired, state.hits = state.hits, set()
+        # A hinted request can still hit entirely in local memory.
+        if state.peer_hits:
+            state.peer_hits.clear()
+            state.expire(expired)
+        elif state.hit_retries_left:
+            state.hit_retries_left -= 1
+            state.forget_unused(expired)
+        else:
+            state.misses.update(expired)
+        return rescan
 
     def lookup(self, key, req_context):
         state = self._state(req_context)
-        self._expire_observations(state)
+        rescan = self._expire_observations(state, key)
         if (
             state.load_failed
             or key in state.misses
             or not (state.read_local or state.peer)
         ):
-            return LookupResult.MISS
+            return LookupResult.RETRY if rescan else LookupResult.MISS
         if self._initial_inventory:
             return LookupResult.RETRY
         if key in state.hits:
+            if rescan:
+                return LookupResult.RETRY
             if self._event_refs is not None:
                 self._event_refs.setdefault(key, 0)
             return LookupResult.HIT
@@ -171,7 +192,7 @@ class DirectGuardManager(OffloadingManager):
             len(state.known) >= self._max_keys
             or (state.gate_misses and key not in self._local_ready)
         ):
-            return LookupResult.MISS
+            return LookupResult.RETRY if rescan else LookupResult.MISS
         # vLLM rescans on RETRY. Queue one batch per scheduling step.
         if key not in state.inflight and len(state.queued) < self._query_batch_keys:
             state.known.add(key)
@@ -193,6 +214,7 @@ class DirectGuardManager(OffloadingManager):
     def mark_load_failure(self, request_id):
         state = self._requests.get(request_id)
         if state:
+            state.stop_rechecks()
             state.load_failed = True
             state.hits.clear()
             state.peer_hits.clear()
@@ -215,10 +237,13 @@ class DirectGuardManager(OffloadingManager):
         state = self._state(req_context)
         if state.load_failed:
             raise ValueError("cannot load a quarantined request")
+        state.stop_rechecks()
         return DirectSpec(tuple(keys), state.hint_id or req_context.req_id)
 
     def prepare_store(self, keys, req_context, *, trigger):
         keys = list(keys)
+        if state := self._requests.get(req_context.req_id):
+            state.stop_rechecks()
         if self._inventory_gate:
             self._drain()
             if keys:
@@ -252,9 +277,49 @@ class DirectGuardManager(OffloadingManager):
         if state.hint_id or prefix:
             self._finishes.append((state.hint_id or rid, state.pending_hint, prefix))
 
-    def _accept_query(self, query, response):
+    def _recheck_waiters(self):
+        # Slots can stay busy for several TTLs. Spend at most one batch per
+        # step on local hits, leaving hinted requests to the foreground.
+        now = self._clock()
+        budget = self._query_batch_keys
+        for rid, state in self._requests.items():
+            if len(self._rechecks) >= 8 or not budget:
+                break
+            if (
+                not state.hits
+                or state.rechecking
+                or not state.rechecks_left
+                or state.hint_id
+                or state.queued
+                or state.inflight
+                or len(state.hits) > budget
+                or not 0 < state.observations_expire_at - now <= self._status_ttl / 2
+            ):
+                continue
+            keys = tuple(state.hits)
+            qid = self._client.request("query", rid, keys, peer=None)
+            state.rechecking = keys
+            state.rechecks_left -= 1
+            budget -= len(keys)
+            query = (rid, state, keys, state.epoch, now + self._status_ttl)
+            self._rechecks[qid] = query, state.observations_expire_at
+
+    def _accept_query(self, query, response, previous=None):
         rid, state, keys, epoch, deadline = query
-        state.inflight.difference_update(keys)
+        if previous is None:
+            state.inflight.difference_update(keys)
+        else:
+            if not state.rechecking:
+                return
+            state.rechecking = ()
+            if (
+                state.queued
+                or state.inflight
+                or state.observations_expire_at != previous
+                or len(state.hits) != len(keys)
+                or not state.hits.issuperset(keys)
+            ):
+                return
         if (
             self._requests.get(rid) is not state
             or state.load_failed
@@ -267,16 +332,20 @@ class DirectGuardManager(OffloadingManager):
         if response.peer_expiry is not None and REMOTE in rows:
             deadline = min(deadline, response.peer_expiry)
         if self._clock() >= deadline:
-            state.expire(keys)
+            if previous is None:
+                state.expire(keys)
             return
         # A valid query reply includes inventory from every rank.
         state.gate_misses = self._inventory_gate and state.hint_id is None
-        if state.hits:
+        if previous is None and state.hits:
             deadline = min(deadline, state.observations_expire_at)
         state.observations_expire_at = deadline
         if state.read_local and rows.count(LOCAL) == len(keys):
-            state.hits.update(keys)
+            if previous is None:
+                state.hits.update(keys)
             return
+        if previous is not None:
+            state.hits.clear()
         if rows.count(MISS) == len(keys):
             state.misses.update(keys)
             state.hits.difference_update(keys)
@@ -304,7 +373,10 @@ class DirectGuardManager(OffloadingManager):
         for state in self._requests.values():
             if partial and not state.peer:
                 continue
-            if removed and not state.inflight.isdisjoint(changed):
+            if removed and (
+                not state.inflight.isdisjoint(changed)
+                or (state.rechecking and not state.hits.isdisjoint(changed))
+            ):
                 state.epoch += 1
             # A publication invalidates a miss. Only a new query grants a hit.
             cached = state.hits if removed else state.misses
@@ -340,6 +412,8 @@ class DirectGuardManager(OffloadingManager):
             query = self._queries.pop(reply.id, None)
             if query is not None:
                 self._accept_query(query, reply)
+            elif check := self._rechecks.pop(reply.id, None):
+                self._accept_query(check[0], reply, check[1])
             for event in reply.events:
                 self._inventory_event(event)
             if reply.error is not None:
@@ -392,6 +466,7 @@ class DirectGuardManager(OffloadingManager):
                 if self._initial_inventory or self._post_store_poll:
                     self._queries[self._poll_id] = None
                     self._post_store_poll = False
+            self._recheck_waiters()
         except BufferError:
             pass  # Retry unsent work after the transport drains.
         self._client.flush()
@@ -425,5 +500,6 @@ class DirectGuardManager(OffloadingManager):
             self._client.close()
             self._requests.clear()
             self._queries.clear()
+            self._rechecks.clear()
             self._finishes.clear()
             self._events.clear()
