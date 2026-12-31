@@ -155,7 +155,18 @@ After the limit, vLLM recomputes the missing prefix.
 ### Host recency updates
 
 GPU hits can bypass Guard and leave a hot prefix vulnerable to eviction.
-The launcher refreshes long prefixes on arrival. Neither option pins or fetches pages.
+The default is `arrival`. Set `--lru-refresh` to `off`, `arrival`, `finish` or
+`both`. This controls eviction order only. It never pins pages, authorizes
+loads or disables the independent lookup freshness checks.
+
+```bash
+bash "$example/launch_packed.sh" /path/to/checkpoint --lru-refresh both
+python "$example/run.py" --lru-refresh arrival -- vllm serve /path/to/checkpoint ...
+```
+
+For the shell wrapper, put the flag immediately after the checkpoint.
+An explicit mode overrides both variables below and uses the default
+threshold for arrival. Omit the flag to use environment settings.
 
 - `DIRECT_REFRESH_ON_FINISH=1` refreshes committed keys still resident
   when a request ends. This extra pass is off by default.
