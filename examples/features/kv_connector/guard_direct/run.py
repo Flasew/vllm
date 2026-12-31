@@ -129,7 +129,7 @@ def endpoint():
     host = os.environ["DIRECT_INSTANCE_HOST"]
     port = int(os.environ.get("DIRECT_INSTANCE_PORT", "17771"))
     return ZmqPeerControlChannel(
-        host, port, host, rank=0, world_size=launched_size()
+        host, port, host, rank=0, group_size=launched_size()
     ).control_bind_address()
 
 
@@ -245,16 +245,6 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
         "--compatibility-digest",
         digest,
     ]
-    binding = endpoint()
-    if binding:
-        host, port = binding
-        command += [
-            "--rank-ports",
-            "--instance-host",
-            host,
-            "--instance-port",
-            str(port),
-        ]
     numa = ["numactl", "--interleave=all"]
     if shutil.which(numa[0]) and subprocess.run([*numa, "true"]).returncode == 0:
         command = numa + command
