@@ -1128,6 +1128,88 @@ def test_hinted_expiry_depends_on_hit_source(client, status):
     assert manager.lookup(KEYS[0], ctx) == expected
 
 
+@pytest.mark.parametrize(
+    "outcome, expected",
+    [
+        ("resident", LookupResult.HIT),
+        ("evicted", LookupResult.MISS),
+        ("pending", LookupResult.RETRY),
+        ("republished", LookupResult.RETRY),
+        ("late", LookupResult.RETRY),
+        ("load_failed", LookupResult.MISS),
+    ],
+)
+def test_recheck_deferred_hit(client, outcome, expected):
+    cfg = _config()
+    cfg.extra_config["metadata_inventory_gate"] = True
+    client.remote = True
+    now = 0.0
+    manager = DirectGuardManager(cfg, client=client, clock=lambda: now)
+    ctx, key = ReqContext("waiting"), KEYS[0]
+    manager.on_new_request(ctx)
+    manager._local_ready.add(key)
+    assert manager.lookup(key, ctx) == LookupResult.RETRY
+
+    def submit_query():
+        client.drain.side_effect = None
+        start = client.request.call_count
+        manager.on_schedule_end(None)
+        sent = client.request.call_args_list[start:]
+        query = call("query", ctx.req_id, (key,), peer=None)
+        assert sent.count(query) == 1
+        return start + sent.index(query)
+
+    # Other requests fill the batch for longer than two five-second TTLs.
+    # No foreground lookup is made while the request waits.
+    for tick in (0.0, 4.0, 8.0):
+        now = tick
+        qid = submit_query()
+        client.drain.side_effect = [[Response(qid, statuses=[LOCAL])], []]
+        manager.on_schedule_end(None)
+
+    now = 12.0
+    qid = submit_query()
+    if outcome == "republished":
+        event = dict(keys=[key], tier="LOCAL_G2", removed=True)
+        manager._inventory_event(event)
+        manager._inventory_event(dict(event, removed=False))
+    elif outcome == "load_failed":
+        manager.mark_load_failure(ctx.req_id)
+    now = 17.0 if outcome == "late" else 14.0
+    status = {"evicted": MISS, "pending": PENDING}.get(outcome, LOCAL)
+    client.drain.side_effect = [[Response(qid, statuses=[status])], []]
+    if outcome == "resident":
+        # The first lookup may precede the normal end-of-step drain.
+        assert manager.lookup(key, ctx) == LookupResult.HIT
+        return
+    manager.on_schedule_end(None)
+    assert manager.lookup(key, ctx) == expected
+
+
+def test_recheck_can_invalidate_an_earlier_key_in_the_same_scan(client):
+    now = 0.0
+    manager = DirectGuardManager(_config(), client=client, clock=lambda: now)
+    ctx = ReqContext("scan")
+    a, b = KEYS[:2]
+    for key in (a, b):
+        assert manager.lookup(key, ctx) == LookupResult.RETRY
+    manager.on_schedule_end(None)
+    [qid] = manager._queries
+    client.drain.side_effect = [[Response(qid, statuses=[LOCAL, LOCAL])], []]
+    manager.on_schedule_end(None)
+    now = 4.0
+    client.drain.side_effect = None
+    manager.on_schedule_end(None)
+    [qid] = manager._rechecks
+    keys = manager._rechecks[qid][0][2]
+    reply = Response(qid, statuses=[MISS if k == a else LOCAL for k in keys])
+    client.drain.side_effect = [[reply]]
+    assert manager.lookup(a, ctx) == LookupResult.HIT
+    now = 5.1
+    assert manager.lookup(b, ctx) == LookupResult.RETRY
+    assert manager.lookup(a, ctx) == LookupResult.MISS
+
+
 @pytest.mark.parametrize("late_reply", [True, False])
 def test_stale_queries_eventually_allow_recomputation(client, late_reply):
     cfg = _config(single=False)

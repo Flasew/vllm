@@ -141,6 +141,11 @@ peer data directly into GPU pages. A probe does not reserve the data.
 Keep the launcher's default asynchronous loads (`sync_load_budget_bytes=0`)
 so vLLM can recompute if the peer evicts a page before delivery.
 
+For an unhinted request waiting for an execution slot, the scheduler can
+recheck local hits before they expire. Only a fresh Guard reply counts.
+These checks run after foreground queries, up to one batch of keys per
+step, eight outstanding checks total and 64 per request.
+
 If a local hit expires while a request waits for an execution slot, the
 connector checks again when the scheduler returns. This applies even if
 the request allowed peer reads. It retries up to eight times per request.
