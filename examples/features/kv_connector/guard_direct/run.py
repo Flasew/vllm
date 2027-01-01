@@ -411,8 +411,8 @@ def child_environment(devices):
         UCX_RNDV_THRESH="4096",
         UCX_ZCOPY_THRESH="4096",
         UCX_RNDV_SCHEME="get_zcopy",
-        UCX_REG_NONBLOCK_MEM_TYPES="",
-        UCX_REG_NONBLOCK_FALLBACK="n",
+        UCX_REG_NONBLOCK_MEM_TYPES="host",
+        UCX_REG_NONBLOCK_FALLBACK="y",
     )
     return env
 

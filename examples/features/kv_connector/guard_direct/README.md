@@ -29,6 +29,11 @@ The launcher requires CUDA, UCX, libatomic, `msgspec>=0.21,<1` and
 pyzmq 25 through 27. Check host RAM, shared memory, locked memory and GPU
 capacity. Use a trusted network for KVCR control ports.
 
+The launcher requests UCX on-demand paging for host memory. On supported
+NICs this avoids pinning the entire Guard pool at startup. The first
+remote access can incur page faults. UCX can fall back to ordinary
+registration when the transport lacks support.
+
 ## Choose a layout
 
 Use one local TP group, one full-attention KV group, one block per chunk,

@@ -131,6 +131,12 @@ def test_launcher_lru_refresh_override(monkeypatch, launcher, mode, blocks, fini
     assert extra["direct_refresh_on_finish"] is finish
 
 
+def test_launcher_requests_on_demand_registration_only_for_host_memory(launcher):
+    env = launcher.child_environment(["mlx5_0:1"])
+    assert env["UCX_REG_NONBLOCK_MEM_TYPES"] == "host"
+    assert env["UCX_REG_NONBLOCK_FALLBACK"] == "y"
+
+
 def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher):
     monkeypatch.delenv("DIRECT_REFRESH_ON_FINISH", raising=False)
     monkeypatch.delenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", raising=False)
