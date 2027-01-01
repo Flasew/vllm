@@ -161,7 +161,7 @@ class DirectIOActor(threading.Thread):
         host = extra.get("control_advertise_host", "127.0.0.1")
         if placement.rank_ports(extra):
             self.control = kvcr.ZmqPeerControlChannel(
-                host, ports[0], host, rank=rank, world_size=self.layout.tp_size
+                host, ports[0], host, rank=rank, group_size=self.layout.tp_size
             )
         else:
             self.control = kvcr.ZmqPeerControlChannel(host, ports[rank], host)

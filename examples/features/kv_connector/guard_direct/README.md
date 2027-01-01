@@ -13,13 +13,14 @@ shard of the host cache.
 
 ## Install
 
-Use vLLM 0.35.0 and the same [KVCR revision](https://github.com/Flasew/kvcr/tree/6d941ae89a3a1718ff82e3e2f8a54be40fac1e83)
+Use vLLM 0.35.0 and the same [KVCR revision](https://github.com/Flasew/kvcr/tree/01101aa9cc8c2ddfa122306fa86489e6c508e398)
 on each host. This build uses [KVCR #291](https://github.com/ai-dynamo/kvcr/pull/291)
-for rank routing. Restart Guard with the matching launcher before
+for rank routing. Each worker supplies its TP group size and port range
+when attaching to Guard. Restart Guard with this launcher before
 starting workers. From the vLLM repository root run
 
 ```bash
-uv pip install 'kvcr @ git+https://github.com/Flasew/kvcr.git@6d941ae89a3a1718ff82e3e2f8a54be40fac1e83' 'nixl==1.5.2'
+uv pip install 'kvcr @ git+https://github.com/Flasew/kvcr.git@01101aa9cc8c2ddfa122306fa86489e6c508e398' 'nixl==1.5.2'
 VLLM_VERSION_OVERRIDE=0.35.0 uv pip install --no-build-isolation -e .
 source .venv/bin/activate
 ```

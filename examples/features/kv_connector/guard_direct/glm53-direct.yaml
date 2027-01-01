@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # One four-GPU GB200 pod. Replace the image, PVC and NIC order for your cluster.
 # Image: install Flasew/vllm guard-direct/clean at /opt/vllm, vLLM 0.35.0,
-# Flasew/kvcr 6d941ae89a3a1718ff82e3e2f8a54be40fac1e83 and NIXL 1.5.2.
+# Flasew/kvcr 01101aa9cc8c2ddfa122306fa86489e6c508e398 and NIXL 1.5.2.
 # Attach the RDMA interfaces using your cluster's network resource settings.
 # Mount the trusted RadixArk/GLM-5.3-NVFP4 snapshot at /models/GLM-5.3-NVFP4.
 # Reference revision: 6e389189d564d9d3e4ea7fa284fe91f136d8ae2a
