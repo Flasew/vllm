@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# One four-GPU GB200 pod. Replace the image, PVC and NIC order for your cluster.
+# Build Flasew/vllm guard-direct/clean-300 at /opt/vllm (vLLM base 3a5cc38).
+# Install ai-dynamo/kvcr 379c290f4d56b0c92a1da85def906248093d4712 and NIXL 1.5.2.
+# Attach the RDMA interfaces using your cluster's network resource settings.
+# Mount the trusted RadixArk/GLM-5.3-NVFP4 snapshot at /models/GLM-5.3-NVFP4.
+# Reference revision: 6e389189d564d9d3e4ea7fa284fe91f136d8ae2a
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-direct
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    nvidia.com/gpu.product: NVIDIA-GB200
+  containers:
+    - name: vllm
+      image: registry.example.com/your-team/vllm-kvcr-direct:clean-300
+      workingDir: /opt/vllm
+      securityContext:
+        capabilities:
+          add: ["IPC_LOCK"]
+      resources:
+        limits:
+          nvidia.com/gpu: 4
+          memory: 800Gi
+      env:
+        - name: DIRECT_INSTANCE_HOST
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - {name: DIRECT_TP_SIZE, value: "4"}
+        - {name: DIRECT_RANK_DEVICES, value: "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1"}
+        - {name: DIRECT_POOL_GIB, value: "640"}  # Total across the four ranks.
+        - {name: DIRECT_MLA_SINGLE, value: "1"}
+        - {name: DIRECT_RANK_LOCAL, value: "0"}
+        - {name: DIRECT_ASYNC_NIXL, value: "1"}
+        - {name: OMP_NUM_THREADS, value: "1"}
+        - {name: OPENBLAS_NUM_THREADS, value: "1"}
+        - {name: PYTHONHASHSEED, value: "0"}
+        - {name: VLLM_USE_RUST_FRONTEND, value: "0"}
+        - {name: VLLM_ENGINE_READY_TIMEOUT_S, value: "5400"}
+        - {name: HF_HUB_OFFLINE, value: "1"}
+      # The launcher starts Guard, builds --kv-transfer-config and serves on
+      # loopback. Use kubectl port-forward pod/glm53-direct 8000:8000.
+      command: ["bash", "examples/features/kv_connector/guard_direct/launch_packed.sh"]
+      args:
+        - /models/GLM-5.3-NVFP4
+        - --port
+        - "8000"
+        - --served-model-name
+        - RadixArk/GLM-5.3-NVFP4
+        - --trust-remote-code
+        - --dtype
+        - bfloat16
+        - --kv-cache-dtype
+        - fp8_ds_mla
+        - --max-model-len
+        - "1048576"
+        - --max-num-seqs
+        - "4"
+        - --max-num-batched-tokens
+        - "8192"
+        - --gpu-memory-utilization
+        - "0.97"
+        - --kv-cache-metrics
+        - --enable-prompt-tokens-details
+        - --reasoning-parser
+        - glm45
+        - --enable-auto-tool-choice
+        - --tool-call-parser
+        - glm47
+        # Real MTP for serving. See README.md for the benchmark-only setting.
+        - --speculative-config
+        - '{"method":"mtp","num_speculative_tokens":5}'
+      volumeMounts:
+        - {name: models, mountPath: /models, readOnly: true}
+        - {name: shm, mountPath: /dev/shm}
+  volumes:
+    - name: models
+      persistentVolumeClaim:
+        claimName: replace-with-models-pvc
+    - name: shm
+      emptyDir: {medium: Memory, sizeLimit: 760Gi}
