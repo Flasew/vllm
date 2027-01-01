@@ -105,6 +105,32 @@ def test_owner_uses_hash_without_group_id(monkeypatch, width):
             assert placement.owner(make_offload_key(raw, group), width) == expected
 
 
+@pytest.mark.parametrize(
+    "mode,blocks,finish",
+    [
+        ("off", 0, False),
+        ("arrival", 1024, False),
+        ("finish", 0, True),
+        ("both", 1024, True),
+    ],
+)
+def test_launcher_lru_refresh_override(monkeypatch, launcher, mode, blocks, finish):
+    monkeypatch.setenv("DIRECT_REFRESH_ON_FINISH", "0" if finish else "1")
+    monkeypatch.setenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", "7")
+    monkeypatch.setenv("DIRECT_RANK_LOCAL", "0")
+    monkeypatch.setenv("DIRECT_MLA_SINGLE", "1")
+    monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
+    command = ["--", "vllm", "serve", "model", "--enable-prefix-caching"]
+    opts = launcher.parse_args(["--lru-refresh", mode, *command])
+    assert opts.command == command
+    cfg = launcher.config_for(
+        "guard.sock", "digest", placement.GIB, lru_refresh=opts.lru_refresh
+    )
+    extra = cfg["kv_connector_extra_config"]
+    assert extra["direct_refresh_on_arrival_min_blocks"] == blocks
+    assert extra["direct_refresh_on_finish"] is finish
+
+
 def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch, launcher):
     monkeypatch.delenv("DIRECT_REFRESH_ON_FINISH", raising=False)
     monkeypatch.delenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", raising=False)

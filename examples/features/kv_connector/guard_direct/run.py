@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Start vLLM and KVCR Guard, or supervise Guard separately for warm restarts."""
 
+import argparse
 import contextlib
 import fcntl
 import hashlib
@@ -132,12 +133,21 @@ def endpoint():
     ).control_bind_address()
 
 
-def config_for(sock, digest, budget):
+def config_for(sock, digest, budget, *, lru_refresh=None):
     binding = endpoint()
     sharded = rank_local()
     tokens = block_tokens()
     # Refresh long prefixes even when a GPU hit skips the host load.
     min_blocks = (65_536 + tokens - 1) // tokens
+    if lru_refresh is None:
+        min_blocks = int(
+            os.getenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", str(min_blocks))
+        )
+        finish = enabled("DIRECT_REFRESH_ON_FINISH", "0")
+    else:
+        if lru_refresh not in ("arrival", "both"):
+            min_blocks = 0
+        finish = lru_refresh in ("finish", "both")
     if binding:
         host, port = binding
         control = dict(
@@ -166,10 +176,8 @@ def config_for(sock, digest, budget):
             "direct_persistent": "DIRECT_GUARD_DIR" in os.environ,
             "direct_mla_single": not sharded,
             "direct_rank_local": sharded,
-            "direct_refresh_on_finish": enabled("DIRECT_REFRESH_ON_FINISH", "0"),
-            "direct_refresh_on_arrival_min_blocks": int(
-                os.getenv("DIRECT_REFRESH_ON_ARRIVAL_MIN_BLOCKS", str(min_blocks))
-            ),
+            "direct_refresh_on_finish": finish,
+            "direct_refresh_on_arrival_min_blocks": min_blocks,
             "direct_rank_nics": enabled("DIRECT_RANK_NICS"),
             "metadata_max_keys_per_request": 524288,
             "metadata_query_batch_keys": 32768,
@@ -419,11 +427,30 @@ def child_environment(devices):
     return env
 
 
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--guard-service", action="store_true")
+    mode.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--lru-refresh",
+        choices=("off", "arrival", "finish", "both"),
+        help="When to refresh Guard recency. Overrides both DIRECT_REFRESH_* settings.",
+    )
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="-- vllm serve ...")
+    args = parser.parse_args(argv)
+    if args.smoke:
+        if args.command:
+            parser.error("--smoke does not take a server command")
+    elif len(args.command) < 2 or args.command[0] != "--":
+        parser.error("supply a server command after --")
+    return args
+
+
 def main():
-    service = sys.argv[1:2] == ["--guard-service"]
-    args = sys.argv[2:] if service else sys.argv[1:]
+    opts = parse_args(sys.argv[1:])
+    service, smoke = opts.guard_service, opts.smoke
     external = "DIRECT_GUARD_DIR" in os.environ
-    smoke = args == ["--smoke"]
     if (service and not external) or (smoke and external):
         raise ValueError(
             "DIRECT_GUARD_DIR is required for --guard-service "
@@ -431,15 +458,10 @@ def main():
         )
     if smoke:
         command = [sys.executable, str(HERE / "smoke.py")]
-    elif len(args) > 1 and args[0] == "--":
-        command = args[1:]
+    else:
+        command = opts.command[1:]
         if any(arg.split("=")[0] == "--kv-transfer-config" for arg in command):
             raise SystemExit("run.py provides --kv-transfer-config")
-    else:
-        raise SystemExit(
-            "usage: run.py --smoke "
-            "| [--guard-service] -- vllm serve /path/to/checkpoint ..."
-        )
     tp = tp_size(command)
     devices = rank_devices(tp)
     os.environ["DIRECT_TP_SIZE"] = str(tp)
@@ -500,7 +522,9 @@ def main():
         if not external:
             (root / "pools").mkdir()
             sock = root / "guard.sock"
-        config = json.dumps(config_for(sock, digest, budget))
+        config = json.dumps(
+            config_for(sock, digest, budget, lru_refresh=opts.lru_refresh)
+        )
         print("DIRECT_CONFIG", config, flush=True)
         command += ["--kv-transfer-config", config]
         env.update(
